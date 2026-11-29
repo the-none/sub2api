@@ -4,7 +4,11 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -191,4 +195,131 @@ func TestUpdateServiceRollbackToVersionAcceptsVPrefix(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrRollbackVersionNotAllowed)
 	require.Contains(t, err.Error(), "no compatible release found")
+}
+
+type updateServiceChecksumClientStub struct {
+	updateServiceGitHubClientStub
+	checksumData []byte
+	checksumErr  error
+}
+
+func (s *updateServiceChecksumClientStub) FetchChecksumFile(context.Context, string) ([]byte, error) {
+	return s.checksumData, s.checksumErr
+}
+
+func writeChecksumTestArchive(t *testing.T) (string, string) {
+	t.Helper()
+	content := []byte("fake archive content")
+	path := filepath.Join(t.TempDir(), "sub2api_0.2.9_linux_amd64.tar.gz")
+	require.NoError(t, os.WriteFile(path, content, 0o600))
+	sum := sha256.Sum256(content)
+	return path, hex.EncodeToString(sum[:])
+}
+
+func TestUpdateServiceApplyReleaseAssetsRejectsMissingChecksumFile(t *testing.T) {
+	svc := NewUpdateService(&updateServiceCacheStub{}, &updateServiceGitHubClientStub{}, "0.1.0", "release")
+	archive := svc.getArchiveName() + ".tar.gz"
+	assets := []Asset{{
+		Name:        archive,
+		DownloadURL: "https://github.com/Wei-Shaw/sub2api/releases/download/v0.2.9/" + archive,
+	}}
+
+	err := svc.applyReleaseAssets(context.Background(), assets)
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "checksums.txt")
+}
+
+func TestUpdateServiceVerifyChecksumRejectsUnlistedAsset(t *testing.T) {
+	path, _ := writeChecksumTestArchive(t)
+	client := &updateServiceChecksumClientStub{checksumData: []byte("deadbeef  other_file.tar.gz\n")}
+	svc := NewUpdateService(&updateServiceCacheStub{}, client, "0.1.0", "release")
+
+	err := svc.verifyChecksum(context.Background(), path, "https://github.com/x/checksums.txt")
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "checksum not found")
+}
+
+func TestUpdateServiceVerifyChecksumRejectsMismatch(t *testing.T) {
+	path, _ := writeChecksumTestArchive(t)
+	client := &updateServiceChecksumClientStub{checksumData: []byte("deadbeef  " + filepath.Base(path) + "\n")}
+	svc := NewUpdateService(&updateServiceCacheStub{}, client, "0.1.0", "release")
+
+	err := svc.verifyChecksum(context.Background(), path, "https://github.com/x/checksums.txt")
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "checksum mismatch")
+}
+
+func TestUpdateServiceVerifyChecksumRejectsFetchError(t *testing.T) {
+	path, _ := writeChecksumTestArchive(t)
+	client := &updateServiceChecksumClientStub{checksumErr: errors.New("network down")}
+	svc := NewUpdateService(&updateServiceCacheStub{}, client, "0.1.0", "release")
+
+	err := svc.verifyChecksum(context.Background(), path, "https://github.com/x/checksums.txt")
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "failed to download checksums")
+}
+
+func TestUpdateServiceVerifyChecksumAcceptsMatch(t *testing.T) {
+	path, hash := writeChecksumTestArchive(t)
+	client := &updateServiceChecksumClientStub{checksumData: []byte(hash + "  " + filepath.Base(path) + "\n")}
+	svc := NewUpdateService(&updateServiceCacheStub{}, client, "0.1.0", "release")
+
+	err := svc.verifyChecksum(context.Background(), path, "https://github.com/x/checksums.txt")
+
+	require.NoError(t, err)
+}
+
+type updateServiceForkGuardClientStub struct {
+	updateServiceGitHubClientStub
+}
+
+func (s *updateServiceForkGuardClientStub) FetchRecentReleases(context.Context, string, int) ([]*GitHubRelease, error) {
+	panic("FetchRecentReleases should not be called for custom fork builds")
+}
+
+func TestUpdateServiceCustomForkBuildDisablesInPlaceUpdateAndRollback(t *testing.T) {
+	cache := &updateServiceCacheStub{}
+	client := &updateServiceForkGuardClientStub{
+		updateServiceGitHubClientStub: updateServiceGitHubClientStub{
+			release: &GitHubRelease{
+				TagName: "v0.2.27",
+				Name:    "v0.2.27",
+			},
+		},
+	}
+	svc := NewUpdateService(cache, client, "0.2.26-account-notify-1", "release")
+
+	err := svc.PerformUpdate(context.Background())
+	require.ErrorIs(t, err, ErrForkInPlaceUpdateDisabled)
+
+	versions, err := svc.ListRollbackVersions(context.Background())
+	require.NoError(t, err)
+	require.Empty(t, versions)
+
+	err = svc.RollbackToVersion(context.Background(), "0.2.25")
+	require.ErrorIs(t, err, ErrForkInPlaceUpdateDisabled)
+
+	info, err := svc.CheckUpdate(context.Background(), true)
+	require.NoError(t, err)
+	require.True(t, info.HasUpdate)
+	require.Equal(t, "source", info.BuildType)
+
+	cachedInfo, err := svc.CheckUpdate(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, cachedInfo.Cached)
+	require.True(t, cachedInfo.HasUpdate)
+	require.Equal(t, "source", cachedInfo.BuildType)
+
+	client.release = &GitHubRelease{
+		TagName: "v0.2.26",
+		Name:    "v0.2.26",
+	}
+	sameBaseInfo, err := svc.CheckUpdate(context.Background(), true)
+	require.NoError(t, err)
+	require.False(t, sameBaseInfo.HasUpdate)
+	require.Equal(t, "source", sameBaseInfo.BuildType)
 }
