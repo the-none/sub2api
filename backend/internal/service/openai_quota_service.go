@@ -23,6 +23,10 @@ import (
 // errors.Is still matches it by identity since ResetCredit returns this var.
 var ErrSparkShadowResetNotSupported = infraerrors.New(http.StatusConflict, "SPARK_SHADOW_RESET_NOT_SUPPORTED", "spark shadow account does not support credit reset; reset the parent account")
 
+// openaiResetCreditDetailsTimeout bounds the optional credit lookup that precedes
+// a manual reset. It is a var so tests can shorten it.
+var openaiResetCreditDetailsTimeout = 8 * time.Second
+
 // Endpoints used by the OpenAI/ChatGPT/Codex quota query and reset feature.
 const (
 	chatGPTUsageURL             = "https://chatgpt.com/backend-api/wham/usage"
@@ -495,13 +499,18 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client: %v", err)
 	}
 
+	if !targeted {
+		// A manual reset spends the credit that expires first, like the automatic reset.
+		// The lookup is optional and gets its own budget: a slow details endpoint must
+		// not consume the redemption's timeout (and, with reservations enabled, claim
+		// the consumption interval for a POST that can no longer be dispatched).
+		detailsCtx, detailsCancel := context.WithTimeout(ctx, openaiResetCreditDetailsTimeout)
+		creditID = earliestOpenAIResetCreditID(s.queryResetCreditDetails(detailsCtx, client, accessToken, chatGPTAccountID, fedRAMP, accountID))
+		detailsCancel()
+	}
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
 	agentIdentity := s.isAgentIdentityAccount(ctx, accountID)
-	if !targeted {
-		// A manual reset spends the credit that expires first, like the automatic reset.
-		creditID = earliestOpenAIResetCreditID(s.queryResetCreditDetails(callCtx, client, accessToken, chatGPTAccountID, fedRAMP, accountID))
-	}
 
 	var payload OpenAIQuotaResetResult
 	for recovered := false; ; {

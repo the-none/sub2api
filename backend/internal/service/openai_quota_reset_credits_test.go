@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +36,10 @@ func (r *openAIQuotaResetReconcilerRecorder) ReconcileOpenAIQuotaReset(_ context
 	return r.err
 }
 
+func isQuotaResetConsumeRequest(r *http.Request) bool {
+	return r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/rate-limit-reset-credits/consume")
+}
+
 func TestResetCreditReconcilesLocalStateWithoutRetryingRedeemedCredit(t *testing.T) {
 	account := &Account{
 		ID:       100,
@@ -53,8 +58,13 @@ func TestResetCreditReconcilesLocalStateWithoutRetryingRedeemedCredit(t *testing
 
 	var upstreamCalls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamCalls++
 		w.Header().Set("content-type", "application/json")
+		if !isQuotaResetConsumeRequest(r) {
+			// Manual reset first looks up credit details; only consume POSTs redeem a credit.
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		upstreamCalls++
 		_, _ = w.Write([]byte(`{"code":"ok","windows_reset":2}`))
 	}))
 	defer srv.Close()
@@ -89,8 +99,12 @@ func TestResetCreditRetryOnlyRepeatsReconciliation(t *testing.T) {
 
 	var upstreamCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamCalls.Add(1)
 		w.Header().Set("content-type", "application/json")
+		if !isQuotaResetConsumeRequest(r) {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		upstreamCalls.Add(1)
 		_, _ = w.Write([]byte(`{"code":"ok","windows_reset":2}`))
 	}))
 	defer srv.Close()

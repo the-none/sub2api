@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -95,4 +97,50 @@ func TestResetCreditLetsUpstreamChooseWhenEarliestCreditIsUnknown(t *testing.T) 
 			require.NotEmpty(t, upstream.consumeBody["redeem_request_id"])
 		})
 	}
+}
+
+// A slow credit-details lookup must not use up the redemption's own timeout:
+// the reset still falls back to an untargeted consume.
+func TestResetCreditSlowCreditDetailsStillRedeems(t *testing.T) {
+	prev := openaiResetCreditDetailsTimeout
+	openaiResetCreditDetailsTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { openaiResetCreditDetailsTimeout = prev })
+
+	account := &Account{
+		ID: 239, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"chatgpt_account_id": "account-slow-details"},
+	}
+	repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	tokenCache := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(account): "fake-token"}}
+	var mu sync.Mutex
+	var paths []string
+	var consumeBody map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("content-type", "application/json")
+		switch r.URL.Path {
+		case manualResetCreditsPath:
+			<-r.Context().Done() // hold the lookup until the client gives up
+		case manualResetConsumePath:
+			if r.Context().Err() == nil {
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&consumeBody))
+			}
+			_, _ = w.Write([]byte(`{"code":"ok","windows_reset":1}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokenCache, nil), newQuotaRedirectingFactory(srv), nil)
+	result, err := svc.ResetCredit(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, "ok", result.Code)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"GET " + manualResetCreditsPath, "POST " + manualResetConsumePath}, paths)
+	require.Empty(t, consumeBody["credit_id"], "an unknown earliest credit lets upstream choose")
+	require.NotEmpty(t, consumeBody["redeem_request_id"])
 }
