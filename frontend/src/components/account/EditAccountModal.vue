@@ -4746,7 +4746,10 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	autoPause7dThreshold.value = typeof extra?.auto_pause_7d_threshold === 'number' ? extra.auto_pause_7d_threshold * 100 : null
 	autoPause5hDisabled.value = extra?.auto_pause_5h_disabled === true
 	autoPause7dDisabled.value = extra?.auto_pause_7d_disabled === true
-	autoResetCreditEnabled.value = extra?.auto_reset_credit_enabled === true
+	// Fork 策略只有 7d 能授权用卡：存量 5h-only 配置（7d 条件关闭）实际不会用卡，
+	// 开关按有效周配置初始化，避免无关编辑保存时静默开启周用卡。
+	autoResetCreditEnabled.value =
+		extra?.auto_reset_credit_enabled === true && extra?.auto_reset_credit_7d_disabled !== true
 	autoResetCredit7dThreshold.value =
 		typeof extra?.auto_reset_credit_7d_threshold === 'number' ? extra.auto_reset_credit_7d_threshold * 100 : 100
 	upstreamBillingAutoProbeEnabled.value = extra?.upstream_billing_probe_enabled === true

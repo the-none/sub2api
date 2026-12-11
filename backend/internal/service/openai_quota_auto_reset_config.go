@@ -32,6 +32,13 @@ type OpenAIAutoResetCreditConfig struct {
 	Disabled7d  bool
 }
 
+// WeeklyTriggerEnabled reports whether the overall 7d window may authorize
+// threshold-driven spending. Under the fork policy this is the only trigger, so
+// a stored 5h-only configuration (7d condition off) has no spending trigger.
+func (c OpenAIAutoResetCreditConfig) WeeklyTriggerEnabled() bool {
+	return c.Enabled && !c.Disabled7d
+}
+
 // ResolveOpenAIAutoResetCreditConfig 只接受 OpenAI OAuth 母账号；历史账号未配置时
 // 始终保持关闭，防止升级后产生意外消费。
 func ResolveOpenAIAutoResetCreditConfig(account *Account) OpenAIAutoResetCreditConfig {

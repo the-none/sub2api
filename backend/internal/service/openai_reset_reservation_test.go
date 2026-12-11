@@ -250,6 +250,45 @@ func TestResetReservationRetryUsesSameBodyAfterWindowChanges(t *testing.T) {
 	require.Equal(t, quota.resetArgs[0], quota.resetArgs[1])
 }
 
+func TestResetReservationEarlyExecutionRequiresWeeklyTrigger(t *testing.T) {
+	// A stored 5h-only automatic configuration (enabled=true, 7d condition off) has
+	// no spending trigger under the fork policy: a full 7d window must not pull a
+	// reserved credit forward. The appointment itself still runs at ExecuteAt.
+	s, repo, accounts, quota := reservationFixture(t)
+	ctx := context.Background()
+	now := s.now().UTC()
+	accounts.account.Extra = map[string]any{
+		OpenAIAutoResetCreditEnabledExtraKey:     true,
+		OpenAIAutoResetCredit7dDisabledExtraKey:  true,
+		OpenAIAutoResetCredit7dThresholdExtraKey: 0.9,
+		"codex_7d_used_percent":                  100.0,
+		"codex_usage_updated_at":                 now.Format(time.RFC3339),
+		"codex_7d_reset_at":                      now.Add(time.Hour).Format(time.RFC3339),
+	}
+	quota.usage.RateLimit.PrimaryWindow.UsedPercent = 100
+	view, err := s.Create(ctx, 12, 20)
+	require.NoError(t, err)
+	queriesAfterCreate := quota.queryCalls.Load()
+
+	handled, err := s.Process(ctx, 12)
+	require.NoError(t, err)
+	require.False(t, handled, "disabled 7d trigger must yield to legacy state maintenance")
+	require.Zero(t, quota.resetCalls.Load(), "7d disabled must not spend the reserved credit early")
+	require.Equal(t, queriesAfterCreate, quota.queryCalls.Load())
+	r, err := repo.Get(ctx, 12)
+	require.NoError(t, err)
+	require.Equal(t, "pending", r.Status)
+	require.Nil(t, r.AttemptedAt)
+
+	s.now = func() time.Time { return view.ExecuteAt }
+	_, err = s.Process(ctx, 12)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), quota.resetCalls.Load(), "due-time execution is independent of the trigger config")
+	r, err = repo.Get(ctx, 12)
+	require.NoError(t, err)
+	require.Equal(t, "completed", r.Status)
+}
+
 func TestResetReservationDisabledIdentityExpiryAndEarlyThreshold(t *testing.T) {
 	for _, scenario := range []string{"disabled", "identity", "expiry", "early threshold"} {
 		t.Run(scenario, func(t *testing.T) {

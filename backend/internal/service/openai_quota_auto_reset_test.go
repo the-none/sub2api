@@ -1670,3 +1670,90 @@ func TestAdminUpdateAccount_StripsAutoResetCreditKeysWhenTypeChangesOffOAuth(t *
 		require.NotContains(t, updated.Extra, key)
 	}
 }
+
+type autoResetCooldownQuota struct {
+	*autoResetTestQuota
+	calls   atomic.Int32
+	onReset func()
+}
+
+func (q *autoResetCooldownQuota) ResetCreditTargeted(context.Context, int64, string, string) (*OpenAIQuotaResetResult, error) {
+	q.calls.Add(1)
+	if q.onReset != nil {
+		q.onReset()
+	}
+	return nil, infraerrors.Conflict("OPENAI_RESET_COOLDOWN", "reset is cooling down")
+}
+
+func TestOpenAIQuotaAutoResetService_CooldownRefusalPreservesConcurrentAttempt(t *testing.T) {
+	newFixture := func(t *testing.T) (*OpenAIQuotaAutoResetService, *autoResetTestAccountRepo, *autoResetTestQuota, *autoResetCooldownQuota, string, string) {
+		t.Helper()
+		service, repo, quota := newResetThresholdTestFixture(t, nil, 1)
+		quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "credit-a", ExpiresAt: time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)}}
+		cooldown := &autoResetCooldownQuota{autoResetTestQuota: quota}
+		service.quota = cooldown
+		creditHash := shortOpenAIAutoResetHash("credit-a")
+		cycleHash := shortOpenAIAutoResetHash(openAIAutoResetCycleSeed(quota.usage))
+		return service, repo, quota, cooldown, creditHash, cycleHash
+	}
+
+	t.Run("another worker's live retry deadline recorded during the query is honored", func(t *testing.T) {
+		service, repo, quota, cooldown, _, _ := newFixture(t)
+		concurrent := &OpenAIAutoResetCreditState{
+			Status: OpenAIAutoResetStatusFailed, TriggerWindow: "7d", AvailableCount: 1,
+			CheckedAt: time.Now().UTC().Format(time.RFC3339), ErrorCode: "OPENAI_RESET_RESULT_UNCONFIRMED",
+			AttemptCreditHash: "other-credit", AttemptCycleHash: "other-cycle", AttemptUnconfirmed: true,
+			RetryAfter: time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339Nano),
+		}
+		quota.onQueryUsage = func() { repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, concurrent) }
+
+		require.NoError(t, service.evaluateAccount(context.Background(), 501))
+		require.Zero(t, cooldown.calls.Load(), "a live RetryAfter from another attempt must not be claimed")
+		state := repo.stateForTest()
+		require.NotNil(t, state)
+		require.Equal(t, *concurrent, *state)
+	})
+
+	t.Run("cooldown refusal keeps the binding and unconfirmed flag observed after the query", func(t *testing.T) {
+		service, repo, quota, cooldown, creditHash, cycleHash := newFixture(t)
+		expiredRetry := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+		quota.onQueryUsage = func() {
+			repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, &OpenAIAutoResetCreditState{
+				Status: OpenAIAutoResetStatusFailed, TriggerWindow: "7d", AvailableCount: 1,
+				CheckedAt: time.Now().UTC().Format(time.RFC3339), ErrorCode: "OPENAI_RESET_RESULT_UNCONFIRMED",
+				AttemptCreditHash: creditHash, AttemptCycleHash: cycleHash, AttemptUnconfirmed: true,
+				RetryAfter: expiredRetry,
+			})
+		}
+
+		require.NoError(t, service.evaluateAccount(context.Background(), 501))
+		require.Equal(t, int32(1), cooldown.calls.Load())
+		state := repo.stateForTest()
+		require.NotNil(t, state)
+		require.Equal(t, OpenAIAutoResetStatusAvailable, state.Status)
+		require.Equal(t, "OPENAI_RESET_COOLDOWN", state.ErrorCode)
+		require.Equal(t, creditHash, state.AttemptCreditHash)
+		require.Equal(t, cycleHash, state.AttemptCycleHash)
+		require.True(t, state.AttemptUnconfirmed)
+		retryAt, err := time.Parse(time.RFC3339Nano, state.RetryAfter)
+		require.NoError(t, err)
+		require.True(t, retryAt.After(time.Now()), "the refusal must still back off")
+	})
+
+	t.Run("cooldown refusal does not overwrite an attempt recorded after the local claim", func(t *testing.T) {
+		service, repo, _, cooldown, _, _ := newFixture(t)
+		newer := &OpenAIAutoResetCreditState{
+			Status: OpenAIAutoResetStatusFailed, TriggerWindow: "7d", AvailableCount: 1,
+			CheckedAt: time.Now().UTC().Format(time.RFC3339), ErrorCode: "OPENAI_RESET_RESULT_UNCONFIRMED",
+			AttemptCreditHash: "newer-credit", AttemptCycleHash: "newer-cycle", AttemptUnconfirmed: true,
+			RetryAfter: time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339Nano),
+		}
+		cooldown.onReset = func() { repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, newer) }
+
+		require.NoError(t, service.evaluateAccount(context.Background(), 501))
+		require.Equal(t, int32(1), cooldown.calls.Load())
+		state := repo.stateForTest()
+		require.NotNil(t, state)
+		require.Equal(t, *newer, *state)
+	})
+}

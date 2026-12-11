@@ -603,7 +603,7 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 	if r.AttemptedAt == nil && now.Before(r.ExecuteAt) {
 		config := ResolveOpenAIAutoResetCreditConfig(account)
 		sevenDay, _ := resolveOpenAIQuotaUtilization(account.Extra, "7d", now)
-		if !config.Enabled || !openAIResetWeeklyThresholdReached(sevenDay, config.Threshold7d) {
+		if !config.WeeklyTriggerEnabled() || !openAIResetWeeklyThresholdReached(sevenDay, config.Threshold7d) {
 			// Preserve the legacy evaluator's cache/backoff and available-credit
 			// state, which the scheduler needs between pause and reset thresholds.
 			return false, nil
@@ -685,7 +685,7 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 	}
 	config := ResolveOpenAIAutoResetCreditConfig(account)
 	updates := buildOpenAIAutoResetUsageUpdates(usage, now)
-	thresholdReached := config.Enabled && openAIResetWeeklyThresholdReached(readOpenAIQuotaUsedPercent(updates, "7d")/100, config.Threshold7d)
+	thresholdReached := config.WeeklyTriggerEnabled() && openAIResetWeeklyThresholdReached(readOpenAIQuotaUsedPercent(updates, "7d")/100, config.Threshold7d)
 	if r.AttemptedAt == nil && now.Before(r.ExecuteAt) && !thresholdReached {
 		if len(updates) > 0 {
 			if err := s.accounts.UpdateExtra(ctx, accountID, updates); err != nil {

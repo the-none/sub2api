@@ -2119,7 +2119,7 @@ describe('EditAccountModal OpenAI 自动使用重置卡', () => {
     wrapper.unmount()
   })
 
-  it('存量账号残留 7d 条件关闭时保存会恢复 7d 条件且不改写 5h 字段', async () => {
+  it('存量 5h-only 账号（7d 条件关闭）仅改名保存时保持周用卡关闭且不改写 5h 字段', async () => {
     const account = buildOpenAIOAuthParentAccount()
     account.extra = {
       auto_reset_credit_enabled: true,
@@ -2128,6 +2128,33 @@ describe('EditAccountModal OpenAI 自动使用重置卡', () => {
     }
     updateAccountMock.mockResolvedValue(account)
     const wrapper = mountModal(account)
+    // 有效周配置为关闭：开关不应显示为开启。
+    expect(wrapper.get('[data-testid="auto-reset-credit-7d-threshold"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('input[data-tour="edit-account-form-name"]').setValue('renamed-account')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const payload = updateAccountMock.mock.calls[0]?.[1]
+    expect(payload?.name).toBe('renamed-account')
+    expect(payload?.extra).toMatchObject({
+      auto_reset_credit_enabled: false,
+      auto_reset_credit_7d_threshold: 0.9
+    })
+    expect(payload?.extra).not.toHaveProperty('auto_reset_credit_5h_disabled')
+    expect(payload?.extra).not.toHaveProperty('auto_reset_credit_5h_threshold')
+    wrapper.unmount()
+  })
+
+  it('存量 5h-only 账号显式开启后保存才授权周用卡', async () => {
+    const account = buildOpenAIOAuthParentAccount()
+    account.extra = {
+      auto_reset_credit_enabled: true,
+      auto_reset_credit_7d_disabled: true,
+      auto_reset_credit_7d_threshold: 0.9
+    }
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await wrapper.get('[data-testid="auto-reset-credit-enabled"]').trigger('click')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
