@@ -67,6 +67,14 @@ type openAIAutoResetQuota interface {
 	ResetCreditTargeted(ctx context.Context, accountID int64, creditID, redeemRequestID string) (*OpenAIQuotaResetResult, error)
 }
 
+// openAIAutoResetStateCASRepo is the optional atomic conditional write used for
+// auto-reset state transitions. It replaces one extra key only while its stored
+// value still equals expected (nil matches a missing key), so a stale worker can
+// never overwrite the attempt evidence a newer worker has recorded.
+type openAIAutoResetStateCASRepo interface {
+	CompareAndSwapExtraKey(ctx context.Context, id int64, key string, expected, next any) (bool, error)
+}
+
 type openAIQuotaUsageAlertObserver interface {
 	ObserveQuotaUsage(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage)
 }
@@ -374,15 +382,22 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		return err
 	}
 
+	// Pre-claim failures replace only this worker's own checking snapshot; if another
+	// worker recorded state during the query, that row wins and is left untouched.
+	failChecking := func(code string, cause error) error {
+		failed := *checking
+		_, err := s.failStateCAS(ctx, accountID, checking, &failed, code, cause)
+		return err
+	}
 	usage, err := s.quota.QueryUsage(ctx, accountID)
 	if err != nil || usage == nil {
-		return s.failState(ctx, accountID, checking, "RESET_CREDIT_QUERY_FAILED", err)
+		return failChecking("RESET_CREDIT_QUERY_FAILED", err)
 	}
 	if err := s.persistFreshUsage(ctx, accountID, usage, now); err != nil {
-		return s.failState(ctx, accountID, checking, "USAGE_SNAPSHOT_WRITE_FAILED", err)
+		return failChecking("USAGE_SNAPSHOT_WRITE_FAILED", err)
 	}
 	if usage.RateLimitResetCredits == nil {
-		return s.failState(ctx, accountID, checking, "RESET_CREDIT_DETAILS_UNAVAILABLE", nil)
+		return failChecking("RESET_CREDIT_DETAILS_UNAVAILABLE", nil)
 	}
 
 	// 查询期间管理员可能关闭开关或调整触发窗口；消费前重新读取账号，确保尚未发出的任务可取消。
@@ -414,6 +429,9 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	if attemptState == nil {
 		attemptState = checking
 	}
+	// Every write from here on is a compare-and-swap against the row observed by the
+	// reread above; if another worker replaces it first, its row wins untouched.
+	expectedState := attemptState
 	finalizeWithoutRedeem := func(triggerWindow string, attemptConfirmed bool) error {
 		if latestStateOwnsAttempt {
 			return nil
@@ -432,7 +450,8 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		if attemptConfirmed {
 			next.AttemptUnconfirmed = false
 		}
-		return s.persistState(ctx, accountID, next)
+		_, err := s.persistStateCAS(ctx, accountID, expectedState, next)
+		return err
 	}
 	if !config.Enabled || !account.IsActive() || !account.Schedulable {
 		return finalizeWithoutRedeem("", false)
@@ -450,7 +469,8 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 					}
 					failed := *checking
 					copyOpenAIAutoResetAttempt(&failed, attemptState)
-					return s.failState(ctx, accountID, &failed, OpenAIQuotaResetWarningAccountRecoveryFailed, err)
+					_, casErr := s.failStateCAS(ctx, accountID, expectedState, &failed, OpenAIQuotaResetWarningAccountRecoveryFailed, err)
+					return casErr
 				}
 				attemptConfirmed = true
 			}
@@ -470,7 +490,8 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			ErrorCode:      "NO_RESET_CREDIT",
 		}
 		copyOpenAIAutoResetAttempt(noCredit, attemptState)
-		return s.persistState(ctx, accountID, noCredit)
+		_, err := s.persistStateCAS(ctx, accountID, expectedState, noCredit)
+		return err
 	}
 
 	cycleSeed := openAIAutoResetCycleSeed(usage)
@@ -479,12 +500,14 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		if latestStateOwnsAttempt {
 			return nil
 		}
-		copyOpenAIAutoResetAttempt(checking, attemptState)
-		checking.Status = OpenAIAutoResetStatusAvailable
-		checking.AvailableCount = available
-		checking.ErrorCode = "OPENAI_RESET_USAGE_TOO_LOW"
-		checking.RetryAfter = now.Add(openAIResetRetryInterval).UTC().Format(time.RFC3339Nano)
-		return s.persistState(ctx, accountID, checking)
+		tooLow := *checking
+		copyOpenAIAutoResetAttempt(&tooLow, attemptState)
+		tooLow.Status = OpenAIAutoResetStatusAvailable
+		tooLow.AvailableCount = available
+		tooLow.ErrorCode = "OPENAI_RESET_USAGE_TOO_LOW"
+		tooLow.RetryAfter = now.Add(openAIResetRetryInterval).UTC().Format(time.RFC3339Nano)
+		_, err := s.persistStateCAS(ctx, accountID, expectedState, &tooLow)
+		return err
 	}
 	cycleHash := shortOpenAIAutoResetHash(cycleSeed)
 	candidate, selectErr := selectOpenAIAutoResetCandidate(usage.autoResetCandidates, available, attemptState, cycleHash)
@@ -501,7 +524,8 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		if failed.AttemptCreditHash == "" || failed.AttemptCycleHash == cycleHash {
 			failed.AttemptCycleHash = cycleHash
 		}
-		return s.failState(ctx, accountID, failed, infraerrors.Reason(selectErr), selectErr)
+		_, err := s.failStateCAS(ctx, accountID, expectedState, failed, infraerrors.Reason(selectErr), selectErr)
+		return err
 	}
 	creditHash := shortOpenAIAutoResetHash(candidate.ID)
 	stableKey := fmt.Sprintf("oarc:%d:%s:%s", accountID, creditHash, cycleHash)
@@ -524,7 +548,9 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	// Keep an immutable copy of the claimed snapshot: no-spend exits only write while
 	// the stored state is still exactly this claim.
 	claimed := *resetting
-	if err := s.persistState(ctx, accountID, &claimed); err != nil {
+	// The checking -> resetting claim is atomic: losing it to another worker aborts
+	// before anything is dispatched.
+	if swapped, err := s.persistStateCAS(ctx, accountID, expectedState, &claimed); err != nil || !swapped {
 		return err
 	}
 
@@ -579,20 +605,24 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		return s.failState(stateCtx, accountID, target, code, cause)
 	}
 	// Exits where this worker spent nothing restore the attempt evidence observed
-	// after the query (not the pre-query checking snapshot) and skip the write when
-	// another worker has replaced the claim in the meantime.
-	noSpendFinal := func(target *OpenAIAutoResetCreditState, write func(context.Context) error, skipped error) error {
+	// after the query (not the pre-query checking snapshot) and replace the claim
+	// only atomically: if another worker has replaced it, that row is preserved and
+	// skipped is returned. A non-empty failCode records the exit as a failure.
+	noSpendFinal := func(target *OpenAIAutoResetCreditState, failCode string, skipped error) error {
 		copyOpenAIAutoResetAttempt(target, attemptState)
 		stateCtx, cancelState := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancelState()
-		owned, ownErr := s.stateUnchanged(stateCtx, accountID, &claimed)
-		if ownErr != nil {
-			return ownErr
+		var swapped bool
+		var casErr error
+		if failCode != "" {
+			swapped, casErr = s.failStateCAS(stateCtx, accountID, &claimed, target, failCode, skipped)
+		} else {
+			swapped, casErr = s.persistStateCAS(stateCtx, accountID, &claimed, target)
 		}
-		if !owned {
+		if casErr == nil && !swapped {
 			return skipped
 		}
-		return write(stateCtx)
+		return casErr
 	}
 	if err != nil {
 		resetting.RetryAfter = time.Now().Add(openAIResetRetryInterval).UTC().Format(time.RFC3339Nano)
@@ -603,9 +633,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			resetting.Status = OpenAIAutoResetStatusAvailable
 			resetting.ErrorCode = reason
 			resetting.LastResultAt = time.Now().UTC().Format(time.RFC3339)
-			return noSpendFinal(resetting, func(stateCtx context.Context) error {
-				return s.persistState(stateCtx, accountID, resetting)
-			}, nil)
+			return noSpendFinal(resetting, "", nil)
 		}
 		if reason == infraerrors.Reason(ErrIdempotencyInProgress) {
 			if state != nil && state.Status == OpenAIAutoResetStatusResetting {
@@ -621,17 +649,13 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 				resetting.Status = OpenAIAutoResetStatusFailed
 				resetting.ErrorCode = reason
 				resetting.LastResultAt = time.Now().UTC().Format(time.RFC3339)
-				return noSpendFinal(resetting, func(stateCtx context.Context) error {
-					return s.persistState(stateCtx, accountID, resetting)
-				}, nil)
+				return noSpendFinal(resetting, "", nil)
 			}
 			return nil
 		}
 		s.recordAudit(accountID, assessment, available, "failed", 0, reason)
 		if !sent {
-			return noSpendFinal(resetting, func(stateCtx context.Context) error {
-				return s.failState(stateCtx, accountID, resetting, reason, err)
-			}, err)
+			return noSpendFinal(resetting, reason, err)
 		}
 		// The request may have reached upstream: always record this ambiguous attempt.
 		return failFinal(resetting, reason, err)
@@ -642,18 +666,23 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	case "no_credit":
 		noCreditAt := time.Now().UTC().Format(time.RFC3339)
 		noCredit := &OpenAIAutoResetCreditState{
-			Status:             OpenAIAutoResetStatusNoCredit,
-			TriggerWindow:      assessment.triggerWindow,
-			AvailableCount:     0,
-			CheckedAt:          noCreditAt,
-			LastResultAt:       noCreditAt,
-			ErrorCode:          "NO_RESET_CREDIT",
-			AttemptCycleHash:   cycleHash,
-			AttemptCreditHash:  creditHash,
-			AttemptUnconfirmed: priorUnconfirmedAttempt,
+			Status:            OpenAIAutoResetStatusNoCredit,
+			TriggerWindow:     assessment.triggerWindow,
+			AvailableCount:    0,
+			CheckedAt:         noCreditAt,
+			LastResultAt:      noCreditAt,
+			ErrorCode:         "NO_RESET_CREDIT",
+			AttemptCycleHash:  cycleHash,
+			AttemptCreditHash: creditHash,
+			// A no-credit reply to this attempt does not resolve an earlier unconfirmed
+			// one; carry the uncertainty observed after the query, not before it.
+			AttemptUnconfirmed: attemptState.AttemptUnconfirmed || attemptState.Status == OpenAIAutoResetStatusResetting,
 		}
 		s.recordAudit(accountID, assessment, available, "no_credit", 0, noCredit.ErrorCode)
-		return persistFinal(noCredit)
+		stateCtx, cancelState := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancelState()
+		_, casErr := s.persistStateCAS(stateCtx, accountID, &claimed, noCredit)
+		return casErr
 	case "ok":
 	default:
 		s.recordAudit(accountID, assessment, available, "failed", 0, "OPENAI_RESET_RESULT_UNCONFIRMED")
@@ -972,7 +1001,60 @@ func (s *OpenAIQuotaAutoResetService) stateUnchanged(ctx context.Context, accoun
 		return false, err
 	}
 	latest := openAIAutoResetStateFromExtra(account.Extra)
-	return latest != nil && written != nil && *latest == *written, nil
+	if written == nil {
+		return latest == nil, nil
+	}
+	return latest != nil && *latest == *written, nil
+}
+
+// persistStateCAS writes next only while the stored state still equals expected,
+// as one repository operation. It reports false (with a nil error) when another
+// worker has replaced the state, in which case that newer row is preserved.
+func (s *OpenAIQuotaAutoResetService) persistStateCAS(ctx context.Context, accountID int64, expected, next *OpenAIAutoResetCreditState) (bool, error) {
+	if next == nil {
+		return false, nil
+	}
+	if cas, ok := s.accountRepo.(openAIAutoResetStateCASRepo); ok {
+		var expectedValue any
+		if expected != nil {
+			expectedValue = expected
+		}
+		return cas.CompareAndSwapExtraKey(ctx, accountID, OpenAIAutoResetCreditStateExtraKey, expectedValue, next)
+	}
+	// Minimal repositories without CAS (test stubs) get a best-effort reread.
+	owned, err := s.stateUnchanged(ctx, accountID, expected)
+	if err != nil || !owned {
+		return false, err
+	}
+	return true, s.persistState(ctx, accountID, next)
+}
+
+// failStateCAS is failState guarded by persistStateCAS. On conflict it returns
+// (false, nil) without logging a failure for the row it did not write.
+func (s *OpenAIQuotaAutoResetService) failStateCAS(ctx context.Context, accountID int64, expected, target *OpenAIAutoResetCreditState, code string, cause error) (bool, error) {
+	if target == nil {
+		target = &OpenAIAutoResetCreditState{}
+	}
+	if strings.TrimSpace(code) == "" {
+		code = "OPENAI_AUTO_RESET_FAILED"
+	}
+	target.Status = OpenAIAutoResetStatusFailed
+	target.ErrorCode = code
+	target.LastResultAt = time.Now().UTC().Format(time.RFC3339)
+	swapped, err := s.persistStateCAS(ctx, accountID, expected, target)
+	if err != nil || !swapped {
+		return swapped, err
+	}
+	slog.Warn("openai_auto_reset_credit_failed",
+		"account_id", accountID,
+		"trigger_window", target.TriggerWindow,
+		"available_count", target.AvailableCount,
+		"error_code", code,
+	)
+	if cause != nil {
+		return true, cause
+	}
+	return true, infraerrors.Conflict(code, "automatic reset credit operation failed")
 }
 
 func (s *OpenAIQuotaAutoResetService) persistState(ctx context.Context, accountID int64, state *OpenAIAutoResetCreditState) error {

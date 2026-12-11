@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -330,6 +331,10 @@ type autoResetTestAccountRepo struct {
 	AccountRepository
 	mu      sync.Mutex
 	account *Account
+	// casHook, when set, runs once just before the next compare-and-swap is
+	// evaluated, simulating another worker's write landing first.
+	casHook  func()
+	casCalls int
 }
 
 func (r *autoResetTestAccountRepo) GetByID(_ context.Context, id int64) (*Account, error) {
@@ -587,6 +592,65 @@ func newResetThresholdTestFixture(t *testing.T, state *OpenAIAutoResetCreditStat
 	service := NewOpenAIQuotaAutoResetService(repo, quota, autoResetTestRecoverer{},
 		NewIdempotencyCoordinator(newInMemoryIdempotencyRepo(), idempotencyConfig), nil, nil, nil)
 	return service, repo, quota
+}
+
+// CompareAndSwapExtraKey mirrors the repository's conditional JSONB update under
+// the mutex: canonical JSON equality, nil expected matching a missing key or null.
+func (r *autoResetTestAccountRepo) CompareAndSwapExtraKey(ctx context.Context, id int64, key string, expected, next any) (bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.casHook != nil {
+		hook := r.casHook
+		r.casHook = nil
+		r.mu.Unlock()
+		hook()
+		r.mu.Lock()
+	}
+	if r.account == nil || r.account.ID != id {
+		return false, nil
+	}
+	current, err := canonicalAutoResetTestJSON(r.account.Extra[key])
+	if err != nil {
+		return false, err
+	}
+	if expected == nil {
+		if current != nil {
+			return false, nil
+		}
+	} else {
+		want, err := canonicalAutoResetTestJSON(expected)
+		if err != nil {
+			return false, err
+		}
+		if !reflect.DeepEqual(current, want) {
+			return false, nil
+		}
+	}
+	stored, err := canonicalAutoResetTestJSON(next)
+	if err != nil {
+		return false, err
+	}
+	if r.account.Extra == nil {
+		r.account.Extra = make(map[string]any)
+	}
+	r.account.Extra[key] = stored
+	r.casCalls++
+	return true, nil
+}
+
+func canonicalAutoResetTestJSON(value any) (any, error) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	var decoded any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return nil, err
+	}
+	return decoded, nil
 }
 
 func (r *autoResetTestAccountRepo) setExtraForTest(key string, value any) {
@@ -1755,5 +1819,93 @@ func TestOpenAIQuotaAutoResetService_CooldownRefusalPreservesConcurrentAttempt(t
 		state := repo.stateForTest()
 		require.NotNil(t, state)
 		require.Equal(t, *newer, *state)
+	})
+}
+
+type autoResetNoCreditQuota struct {
+	*autoResetTestQuota
+	calls atomic.Int32
+}
+
+func (q *autoResetNoCreditQuota) ResetCreditTargeted(context.Context, int64, string, string) (*OpenAIQuotaResetResult, error) {
+	q.calls.Add(1)
+	return &OpenAIQuotaResetResult{Code: "no_credit"}, nil
+}
+
+// TestOpenAIQuotaAutoResetService_StateWritesAreCompareAndSwap covers the three
+// Stage 1 R2 probes: every no-spend state write after the claim or the query is
+// conditional on the state this worker observed, so a concurrent winner survives.
+func TestOpenAIQuotaAutoResetService_StateWritesAreCompareAndSwap(t *testing.T) {
+	candidates := func(quota *autoResetTestQuota) (string, string) {
+		quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "credit-a", ExpiresAt: time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)}}
+		return shortOpenAIAutoResetHash("credit-a"), shortOpenAIAutoResetHash(openAIAutoResetCycleSeed(quota.usage))
+	}
+	unconfirmedWinner := func(creditHash, cycleHash string, retryAfter time.Time) *OpenAIAutoResetCreditState {
+		return &OpenAIAutoResetCreditState{
+			Status: OpenAIAutoResetStatusFailed, TriggerWindow: "7d", AvailableCount: 1,
+			CheckedAt: time.Now().UTC().Format(time.RFC3339), ErrorCode: "OPENAI_RESET_RESULT_UNCONFIRMED",
+			AttemptCreditHash: creditHash, AttemptCycleHash: cycleHash, AttemptUnconfirmed: true,
+			RetryAfter: retryAfter.UTC().Format(time.RFC3339Nano),
+		}
+	}
+
+	t.Run("winner replacing the claim before the cooldown write is preserved", func(t *testing.T) {
+		service, repo, quota := newResetThresholdTestFixture(t, nil, 1)
+		candidates(quota)
+		cooldown := &autoResetCooldownQuota{autoResetTestQuota: quota}
+		service.quota = cooldown
+		winner := unconfirmedWinner("winner-credit", "winner-cycle", time.Now().Add(10*time.Minute))
+		hookRan := false
+		// Land the winner at the atomic point of this worker's post-refusal write,
+		// i.e. after any snapshot comparison a non-atomic guard could make.
+		cooldown.onReset = func() {
+			repo.mu.Lock()
+			repo.casHook = func() {
+				hookRan = true
+				repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, winner)
+			}
+			repo.mu.Unlock()
+		}
+
+		require.NoError(t, service.evaluateAccount(context.Background(), 501))
+		require.Equal(t, int32(1), cooldown.calls.Load())
+		require.True(t, hookRan, "the cooldown exit must write through compare-and-swap")
+		state := repo.stateForTest()
+		require.NotNil(t, state)
+		require.Equal(t, *winner, *state, "the stale cooldown write must not replace the winner")
+	})
+
+	t.Run("winner recorded during a failing query is preserved", func(t *testing.T) {
+		service, repo, quota := newResetThresholdTestFixture(t, nil, 1)
+		creditHash, cycleHash := candidates(quota)
+		winner := unconfirmedWinner(creditHash, cycleHash, time.Now().Add(10*time.Minute))
+		quota.onQueryUsage = func() { repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, winner) }
+		quota.queryErr = errors.New("upstream EOF")
+
+		_ = service.evaluateAccount(context.Background(), 501)
+		require.Zero(t, quota.resetCalls.Load())
+		state := repo.stateForTest()
+		require.NotNil(t, state)
+		require.NotEqual(t, "RESET_CREDIT_QUERY_FAILED", state.ErrorCode)
+		require.Equal(t, *winner, *state, "the stale checking write must not replace the winner")
+	})
+
+	t.Run("no_credit after an elapsed unconfirmed binding keeps the uncertainty", func(t *testing.T) {
+		service, repo, quota := newResetThresholdTestFixture(t, nil, 1)
+		creditHash, cycleHash := candidates(quota)
+		noCredit := &autoResetNoCreditQuota{autoResetTestQuota: quota}
+		service.quota = noCredit
+		quota.onQueryUsage = func() {
+			repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, unconfirmedWinner(creditHash, cycleHash, time.Now().Add(-time.Minute)))
+		}
+
+		require.NoError(t, service.evaluateAccount(context.Background(), 501))
+		require.Equal(t, int32(1), noCredit.calls.Load(), "the elapsed binding is retried with the same credit")
+		state := repo.stateForTest()
+		require.NotNil(t, state)
+		require.Equal(t, OpenAIAutoResetStatusNoCredit, state.Status)
+		require.Equal(t, creditHash, state.AttemptCreditHash)
+		require.Equal(t, cycleHash, state.AttemptCycleHash)
+		require.True(t, state.AttemptUnconfirmed, "no_credit must not resolve the earlier unconfirmed attempt")
 	})
 }

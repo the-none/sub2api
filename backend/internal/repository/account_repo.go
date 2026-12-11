@@ -15,6 +15,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -3039,6 +3040,95 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 		}
 	}
 	return nil
+}
+
+// The OpenAI auto-reset evaluator type-asserts the repository against this
+// method set; keep the signature in sync with service.openAIAutoResetStateCASRepo.
+var _ interface {
+	CompareAndSwapExtraKey(ctx context.Context, id int64, key string, expected, next any) (bool, error)
+} = (*accountRepository)(nil)
+
+// CompareAndSwapExtraKey atomically replaces one top-level extra key only while
+// its stored value still equals expected (canonical JSONB equality). A nil
+// expected matches a missing key or JSON null. It returns (false, nil) when the
+// stored value no longer matches, or the account is missing, and never writes then.
+func (r *accountRepository) CompareAndSwapExtraKey(ctx context.Context, id int64, key string, expected, next any) (bool, error) {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.CompareAndSwapExtraKey(ctx, id, key, expected, next)
+	}
+	key = strings.TrimSpace(key)
+	if key == "" || key == "codex_fingerprint_seed" {
+		return false, fmt.Errorf("compare-and-swap is not supported for extra key %q", key)
+	}
+	nextPayload, err := json.Marshal(next)
+	if err != nil {
+		return false, err
+	}
+	var expectedPayload any
+	if expected != nil {
+		encoded, marshalErr := json.Marshal(expected)
+		if marshalErr != nil {
+			return false, marshalErr
+		}
+		expectedPayload = string(encoded)
+	}
+
+	updates := map[string]any{key: next}
+	durableSchedulerChange := shouldEnqueueSchedulerOutboxForExtraUpdates(updates)
+	baseCtx := ctx
+	contextTx := dbent.TxFromContext(ctx)
+	client := clientFromContext(ctx, r.client)
+	var tx *dbent.Tx
+	if durableSchedulerChange && contextTx == nil {
+		var txErr error
+		tx, txErr = r.client.Tx(ctx)
+		if txErr != nil && !errors.Is(txErr, dbent.ErrTxStarted) {
+			return false, txErr
+		}
+		if tx != nil {
+			defer func() { _ = tx.Rollback() }()
+			ctx = dbent.NewTxContext(ctx, tx)
+			client = tx.Client()
+		}
+	}
+	extraExpression := "jsonb_set(COALESCE(extra, '{}'::jsonb), ARRAY[$2::text], $3::jsonb, true)"
+	if service.ShouldEnsureCodexFingerprintSeedForExtraUpdates(updates) {
+		extraExpression = ensureCodexFingerprintSeedSQL(extraExpression)
+	}
+	result, err := client.ExecContext(
+		ctx,
+		"UPDATE accounts SET extra = "+extraExpression+", updated_at = NOW() "+
+			"WHERE id = $1 AND deleted_at IS NULL AND ("+
+			"($4::jsonb IS NULL AND (extra -> $2::text IS NULL OR extra -> $2::text = 'null'::jsonb)) OR "+
+			"($4::jsonb IS NOT NULL AND extra -> $2::text = $4::jsonb))",
+		id, key, string(nextPayload), expectedPayload,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected == 0 {
+		return false, nil
+	}
+	if durableSchedulerChange {
+		if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+			return false, err
+		}
+		if tx != nil {
+			if err := tx.Commit(); err != nil {
+				return false, err
+			}
+		}
+		if contextTx == nil {
+			r.syncSchedulerAccountSnapshot(baseCtx, id)
+		}
+	} else if dbent.TxFromContext(ctx) == nil {
+		r.syncSchedulerAccountSnapshot(ctx, id)
+	}
+	return true, nil
 }
 
 // UpdateUpstreamBillingProbeSnapshot stores a probe result only while the

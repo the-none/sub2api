@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -692,4 +693,93 @@ type reservationGetBatchErrorRepo struct {
 
 func (r *reservationGetBatchErrorRepo) GetByIDs(context.Context, []int64) ([]*Account, error) {
 	return nil, r.err
+}
+
+// reservationHookAccounts lets a test change the account right before a given
+// GetByID call returns, to interleave administrator edits with Process.
+type reservationHookAccounts struct {
+	*autoResetTestAccountRepo
+	calls atomic.Int32
+	onGet func(call int32)
+}
+
+func (r *reservationHookAccounts) GetByID(ctx context.Context, id int64) (*Account, error) {
+	call := r.calls.Add(1)
+	if r.onGet != nil {
+		r.onGet(call)
+	}
+	return r.autoResetTestAccountRepo.GetByID(ctx, id)
+}
+
+func TestResetReservationEarlyClaimWithdrawnDuringProcess(t *testing.T) {
+	withdrawals := map[string]func(*autoResetTestAccountRepo){
+		"master switch off": func(repo *autoResetTestAccountRepo) {
+			repo.setExtraForTest(OpenAIAutoResetCreditEnabledExtraKey, false)
+		},
+		"7d condition off": func(repo *autoResetTestAccountRepo) {
+			repo.setExtraForTest(OpenAIAutoResetCredit7dDisabledExtraKey, true)
+		},
+	}
+	for _, stage := range []string{"during QueryUsage", "between QueryUsage and Execute"} {
+		for name, withdraw := range withdrawals {
+			t.Run(stage+"/"+name, func(t *testing.T) {
+				s, repo, accounts, quota := reservationFixture(t)
+				ctx := context.Background()
+				now := s.now().UTC()
+				accounts.account.Extra = map[string]any{
+					OpenAIAutoResetCreditEnabledExtraKey:     true,
+					OpenAIAutoResetCredit7dThresholdExtraKey: 0.9,
+					"codex_7d_used_percent":                  100.0,
+					"codex_usage_updated_at":                 now.Format(time.RFC3339),
+					"codex_7d_reset_at":                      now.Add(time.Hour).Format(time.RFC3339),
+				}
+				quota.usage.RateLimit.PrimaryWindow.UsedPercent = 100
+				view, err := s.Create(ctx, 12, 20)
+				require.NoError(t, err)
+				require.Equal(t, 40*time.Minute, view.ExecuteAt.Sub(now))
+
+				hooked := &reservationHookAccounts{autoResetTestAccountRepo: accounts}
+				s.accounts = hooked
+				withdrawn := false
+				switch stage {
+				case "during QueryUsage":
+					quota.onQueryUsage = func() { withdraw(accounts); withdrawn = true }
+				default:
+					// The first account read after the reservation is claimed
+					// ("resetting") is the one inside the execution, right before dispatch.
+					hooked.onGet = func(int32) {
+						if claimed, _ := repo.Get(ctx, 12); !withdrawn && claimed != nil && claimed.Status == "resetting" {
+							withdraw(accounts)
+							withdrawn = true
+						}
+					}
+				}
+
+				_, err = s.Process(ctx, 12)
+				require.NoError(t, err)
+				require.True(t, withdrawn, "the withdrawal must interleave with Process")
+				require.Zero(t, quota.resetCalls.Load(), "withdrawn authorization must not spend early")
+				r, err := repo.Get(ctx, 12)
+				require.NoError(t, err)
+				require.Equal(t, "pending", r.Status)
+				require.Nil(t, r.AttemptedAt)
+				require.Empty(t, r.ErrorCode)
+				require.NotNil(t, r.NextCheckAt)
+				require.False(t, r.NextCheckAt.After(view.ExecuteAt), "must keep waiting for the appointment")
+
+				// The appointment itself is independent of the automatic trigger.
+				quota.onQueryUsage, hooked.onGet = nil, nil
+				s.now = func() time.Time { return view.ExecuteAt }
+				// A refusal inside the claim leaves a retryable idempotency record;
+				// let the fixture's 1ms (wall-clock) failed-retry backoff elapse.
+				time.Sleep(5 * time.Millisecond)
+				_, err = s.Process(ctx, 12)
+				require.NoError(t, err)
+				require.Equal(t, int32(1), quota.resetCalls.Load())
+				r, err = repo.Get(ctx, 12)
+				require.NoError(t, err)
+				require.Equal(t, "completed", r.Status)
+			})
+		}
+	}
 }

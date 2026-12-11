@@ -20,9 +20,20 @@ func openAIResetWeeklyThresholdReached(utilization, threshold float64) bool {
 		utilization > 0.20 && utilization <= 1 && utilization >= threshold
 }
 
+// openAIResetEarlyCancelledReason marks an early reservation claim withdrawn
+// before dispatch because automatic weekly spending is no longer authorized.
+const openAIResetEarlyCancelledReason = "OPENAI_RESET_EARLY_CANCELLED"
+
+// openAIResetReservationEarlyAuthorized reports whether the account's latest
+// configuration lets fresh overall-7d usage pull a reservation ahead of ExecuteAt.
+func openAIResetReservationEarlyAuthorized(account *Account, utilization7d float64) bool {
+	config := ResolveOpenAIAutoResetCreditConfig(account)
+	return config.WeeklyTriggerEnabled() && openAIResetWeeklyThresholdReached(utilization7d, config.Threshold7d)
+}
+
 func openAIResetNotSent(err error) bool {
 	switch infraerrors.Reason(err) {
-	case "OPENAI_RESET_COOLDOWN", "OPENAI_RESET_USAGE_TOO_LOW", "OPENAI_RESET_LOCK_UNAVAILABLE", "OPENAI_RESET_BUSY", "OPENAI_RESET_RESERVED":
+	case "OPENAI_RESET_COOLDOWN", "OPENAI_RESET_USAGE_TOO_LOW", "OPENAI_RESET_LOCK_UNAVAILABLE", "OPENAI_RESET_BUSY", "OPENAI_RESET_RESERVED", openAIResetEarlyCancelledReason:
 		return true
 	}
 	return false

@@ -683,10 +683,29 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 		}
 		return finish("expired", "OPENAI_RESET_NOTHING_TO_RESET")
 	}
-	config := ResolveOpenAIAutoResetCreditConfig(account)
+	// Reread after the query: the administrator may have changed the subscription,
+	// the account status or the automatic-spending configuration while it ran.
+	// The operation is bound to identity+credit, independent of appointment UUID
+	// and quota windows. Cancelling/rebooking can never change its redeem ID.
+	account, err = s.accounts.GetByID(ctx, accountID)
+	if err != nil {
+		return true, err
+	}
+	if !isOpenAIAutoResetCreditAccount(account) || openAIResetIdentity(account) != r.IdentityHash {
+		if r.AttemptedAt != nil {
+			return finish("unknown", "SUBSCRIPTION_CHANGED_AFTER_ATTEMPT")
+		}
+		return finish("invalidated", "SUBSCRIPTION_CHANGED")
+	}
+	if !account.IsActive() {
+		return true, nil
+	}
 	updates := buildOpenAIAutoResetUsageUpdates(usage, now)
-	thresholdReached := config.WeeklyTriggerEnabled() && openAIResetWeeklyThresholdReached(readOpenAIQuotaUsedPercent(updates, "7d")/100, config.Threshold7d)
-	if r.AttemptedAt == nil && now.Before(r.ExecuteAt) && !thresholdReached {
+	fresh7d := readOpenAIQuotaUsedPercent(updates, "7d") / 100
+	// Only the latest account's weekly trigger may pull a first attempt ahead of
+	// ExecuteAt; due-time execution never depends on the automatic configuration.
+	earlyClaim := firstAttempt && now.Before(r.ExecuteAt)
+	if earlyClaim && !openAIResetReservationEarlyAuthorized(account, fresh7d) {
 		if len(updates) > 0 {
 			if err := s.accounts.UpdateExtra(ctx, accountID, updates); err != nil {
 				return true, err
@@ -708,21 +727,6 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 		r.NextCheckAt = &nextLow
 		r.ErrorCode = "OPENAI_RESET_USAGE_TOO_LOW"
 		return true, s.save(ctx, r)
-	}
-	// The operation is bound to identity+credit, independent of appointment UUID
-	// and quota windows. Cancelling/rebooking can never change its redeem ID.
-	account, err = s.accounts.GetByID(ctx, accountID)
-	if err != nil {
-		return true, err
-	}
-	if !isOpenAIAutoResetCreditAccount(account) || openAIResetIdentity(account) != r.IdentityHash {
-		if r.AttemptedAt != nil {
-			return finish("unknown", "SUBSCRIPTION_CHANGED_AFTER_ATTEMPT")
-		}
-		return finish("invalidated", "SUBSCRIPTION_CHANGED")
-	}
-	if !account.IsActive() {
-		return true, nil
 	}
 	if r.AttemptedAt == nil {
 		r.AttemptedAt = &now
@@ -752,6 +756,11 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 		}
 		if !s.now().Before(r.ExpiresAt.Add(-openAIResetReservationCutoff)) {
 			return nil, infraerrors.Conflict("OPENAI_RESET_TOO_LATE", "reset deadline passed")
+		}
+		// Last check before dispatch: an early claim stands only while the latest
+		// account still authorizes weekly spending at the observed usage.
+		if earlyClaim && s.now().Before(r.ExecuteAt) && !openAIResetReservationEarlyAuthorized(current, fresh7d) {
+			return nil, infraerrors.Conflict(openAIResetEarlyCancelledReason, "automatic weekly spending was withdrawn before the appointment")
 		}
 		if deadline, ok := execCtx.Deadline(); ok && time.Until(deadline) < openaiQuotaUpstreamTimeout+5*time.Second {
 			return nil, infraerrors.Conflict("OPENAI_RESET_RETRY_LATER", "insufficient time to start redemption")
@@ -794,15 +803,22 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 		} else {
 			nextCheck = s.now().UTC().Add(openAIResetRetryInterval)
 		}
+		if reason == openAIResetEarlyCancelledReason && r.ExecuteAt.Before(nextCheck) {
+			nextCheck = r.ExecuteAt
+		}
 		r.NextCheckAt = &nextCheck
 		if firstAttempt && notDispatched {
 			r.Status, r.AttemptedAt = "pending", nil
 		}
 		r.ErrorCode = reason
-		if r.ErrorCode == "OPENAI_RESET_NOTHING_TO_RESET" || notDispatched {
+		if reason == openAIResetEarlyCancelledReason {
+			// Back to an ordinary wait for the appointment, not an error state.
+			r.ErrorCode = ""
+		}
+		if reason == "OPENAI_RESET_NOTHING_TO_RESET" || notDispatched {
 			r.OnlyNoopAttempts = onlyNoops
 		}
-		if r.ErrorCode == "" {
+		if r.ErrorCode == "" && reason != openAIResetEarlyCancelledReason {
 			r.ErrorCode = "RESET_REQUEST_FAILED"
 		}
 		if infraerrors.Reason(err) == infraerrors.Reason(ErrIdempotencyInProgress) && now.Sub(*r.AttemptedAt) > 2*time.Minute {
