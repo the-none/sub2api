@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -332,6 +333,10 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	now := time.Now()
 	assessment := s.assessExtra(account, config, now)
 	state := openAIAutoResetStateFromExtra(account.Extra)
+	// Every write before the claim is conditional on the state subkey exactly as
+	// read here, so another worker's newer attempt (binding, RetryAfter) that lands
+	// after this read is never replaced by this worker's stale view.
+	expectedRaw := openAIAutoResetRawState(account.Extra)
 	if state != nil {
 		if retryAt, err := time.Parse(time.RFC3339Nano, state.RetryAfter); err == nil && now.Before(retryAt) {
 			return nil
@@ -356,14 +361,17 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		if !assessment.pauseReached && state != nil && state.TriggerWindow != "" {
 			switch state.Status {
 			case OpenAIAutoResetStatusAvailable, OpenAIAutoResetStatusNoCredit, OpenAIAutoResetStatusSuccess:
-				state.TriggerWindow = ""
-				state.ErrorCode = ""
-				if state.AvailableCount > 0 {
-					state.Status = OpenAIAutoResetStatusAvailable
+				cleaned := *state
+				cleaned.TriggerWindow = ""
+				cleaned.ErrorCode = ""
+				if cleaned.AvailableCount > 0 {
+					cleaned.Status = OpenAIAutoResetStatusAvailable
 				} else {
-					state.Status = OpenAIAutoResetStatusNoCredit
+					cleaned.Status = OpenAIAutoResetStatusNoCredit
 				}
-				return s.persistState(ctx, accountID, state)
+				// On a miss another worker's newer row stands; nothing to clean up.
+				_, err := s.persistStateCAS(ctx, accountID, expectedRaw, &cleaned)
+				return err
 			}
 		}
 		return nil
@@ -378,7 +386,9 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		CheckedAt:      now.UTC().Format(time.RFC3339),
 	}
 	copyOpenAIAutoResetAttempt(checking, state)
-	if err := s.persistState(ctx, accountID, checking); err != nil {
+	// Enter checking only from the observed state (nil initializes a missing/null
+	// key). Losing to another worker stops here, before querying or claiming.
+	if swapped, err := s.persistStateCAS(ctx, accountID, expectedRaw, checking); err != nil || !swapped {
 		return err
 	}
 
@@ -594,15 +604,20 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			return nil, infraerrors.Conflict("OPENAI_RESET_RESULT_UNCONFIRMED", "unexpected upstream reset result")
 		}
 	})
+	// Final writes after the claim also replace only this worker's own claim: a newer
+	// row written by another worker is preserved. Confirmed provider receipts stay
+	// durable in the idempotency store regardless of this state subkey.
 	persistFinal := func(target *OpenAIAutoResetCreditState) error {
 		stateCtx, cancelState := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancelState()
-		return s.persistState(stateCtx, accountID, target)
+		_, casErr := s.persistStateCAS(stateCtx, accountID, &claimed, target)
+		return casErr
 	}
 	failFinal := func(target *OpenAIAutoResetCreditState, code string, cause error) error {
 		stateCtx, cancelState := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancelState()
-		return s.failState(stateCtx, accountID, target, code, cause)
+		_, casErr := s.failStateCAS(stateCtx, accountID, &claimed, target, code, cause)
+		return casErr
 	}
 	// Exits where this worker spent nothing restore the attempt evidence observed
 	// after the query (not the pre-query checking snapshot) and replace the claim
@@ -993,33 +1008,76 @@ func copyOpenAIAutoResetAttempt(target, source *OpenAIAutoResetCreditState) {
 	target.AttemptUnconfirmed = source.AttemptUnconfirmed || source.Status == OpenAIAutoResetStatusResetting
 }
 
+// openAIAutoResetRawState returns the stored state subkey exactly as read, so a
+// compare-and-swap matches legacy rows carrying fields the struct does not know.
+// A missing key or JSON null is reported as nil.
+func openAIAutoResetRawState(extra map[string]any) any {
+	if extra == nil {
+		return nil
+	}
+	return normalizeOpenAIAutoResetExpected(extra[OpenAIAutoResetCreditStateExtraKey])
+}
+
+// normalizeOpenAIAutoResetExpected maps every spelling of "no state" (untyped nil,
+// a typed nil pointer, anything encoding to JSON null) to an untyped nil, which
+// CompareAndSwapExtraKey matches against a missing key or JSON null.
+func normalizeOpenAIAutoResetExpected(expected any) any {
+	if expected == nil {
+		return nil
+	}
+	if typed, ok := expected.(*OpenAIAutoResetCreditState); ok && typed == nil {
+		return nil
+	}
+	if encoded, err := json.Marshal(expected); err == nil && string(encoded) == "null" {
+		return nil
+	}
+	return expected
+}
+
+// canonicalOpenAIAutoResetJSON decodes a value's JSON encoding into generic form so
+// two spellings of the same document compare equal.
+func canonicalOpenAIAutoResetJSON(value any) (any, error) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	var decoded any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return nil, err
+	}
+	return decoded, nil
+}
+
 // stateUnchanged rereads the account and reports whether the stored auto-reset state
-// is still exactly the snapshot this worker last wrote.
-func (s *OpenAIQuotaAutoResetService) stateUnchanged(ctx context.Context, accountID int64, written *OpenAIAutoResetCreditState) (bool, error) {
+// subkey still equals expected (canonical JSON; nil matches a missing key or null).
+func (s *OpenAIQuotaAutoResetService) stateUnchanged(ctx context.Context, accountID int64, expected any) (bool, error) {
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil || account == nil {
 		return false, err
 	}
-	latest := openAIAutoResetStateFromExtra(account.Extra)
-	if written == nil {
-		return latest == nil, nil
+	latest, err := canonicalOpenAIAutoResetJSON(openAIAutoResetRawState(account.Extra))
+	if err != nil {
+		return false, err
 	}
-	return latest != nil && *latest == *written, nil
+	want, err := canonicalOpenAIAutoResetJSON(normalizeOpenAIAutoResetExpected(expected))
+	if err != nil {
+		return false, err
+	}
+	return reflect.DeepEqual(latest, want), nil
 }
 
 // persistStateCAS writes next only while the stored state still equals expected,
-// as one repository operation. It reports false (with a nil error) when another
-// worker has replaced the state, in which case that newer row is preserved.
-func (s *OpenAIQuotaAutoResetService) persistStateCAS(ctx context.Context, accountID int64, expected, next *OpenAIAutoResetCreditState) (bool, error) {
+// as one repository operation. expected is either a state this worker observed or
+// wrote, or the raw stored value (nil for a missing key or JSON null). It reports
+// false (with a nil error) when another worker has replaced the state, in which
+// case that newer row is preserved.
+func (s *OpenAIQuotaAutoResetService) persistStateCAS(ctx context.Context, accountID int64, expected any, next *OpenAIAutoResetCreditState) (bool, error) {
 	if next == nil {
 		return false, nil
 	}
+	expected = normalizeOpenAIAutoResetExpected(expected)
 	if cas, ok := s.accountRepo.(openAIAutoResetStateCASRepo); ok {
-		var expectedValue any
-		if expected != nil {
-			expectedValue = expected
-		}
-		return cas.CompareAndSwapExtraKey(ctx, accountID, OpenAIAutoResetCreditStateExtraKey, expectedValue, next)
+		return cas.CompareAndSwapExtraKey(ctx, accountID, OpenAIAutoResetCreditStateExtraKey, expected, next)
 	}
 	// Minimal repositories without CAS (test stubs) get a best-effort reread.
 	owned, err := s.stateUnchanged(ctx, accountID, expected)
@@ -1029,9 +1087,9 @@ func (s *OpenAIQuotaAutoResetService) persistStateCAS(ctx context.Context, accou
 	return true, s.persistState(ctx, accountID, next)
 }
 
-// failStateCAS is failState guarded by persistStateCAS. On conflict it returns
+// failStateCAS records a failure guarded by persistStateCAS. On conflict it returns
 // (false, nil) without logging a failure for the row it did not write.
-func (s *OpenAIQuotaAutoResetService) failStateCAS(ctx context.Context, accountID int64, expected, target *OpenAIAutoResetCreditState, code string, cause error) (bool, error) {
+func (s *OpenAIQuotaAutoResetService) failStateCAS(ctx context.Context, accountID int64, expected any, target *OpenAIAutoResetCreditState, code string, cause error) (bool, error) {
 	if target == nil {
 		target = &OpenAIAutoResetCreditState{}
 	}
@@ -1062,31 +1120,6 @@ func (s *OpenAIQuotaAutoResetService) persistState(ctx context.Context, accountI
 		return nil
 	}
 	return s.accountRepo.UpdateExtra(ctx, accountID, map[string]any{OpenAIAutoResetCreditStateExtraKey: state})
-}
-
-func (s *OpenAIQuotaAutoResetService) failState(ctx context.Context, accountID int64, state *OpenAIAutoResetCreditState, code string, cause error) error {
-	if state == nil {
-		state = &OpenAIAutoResetCreditState{}
-	}
-	if strings.TrimSpace(code) == "" {
-		code = "OPENAI_AUTO_RESET_FAILED"
-	}
-	state.Status = OpenAIAutoResetStatusFailed
-	state.ErrorCode = code
-	state.LastResultAt = time.Now().UTC().Format(time.RFC3339)
-	if err := s.persistState(ctx, accountID, state); err != nil {
-		return err
-	}
-	slog.Warn("openai_auto_reset_credit_failed",
-		"account_id", accountID,
-		"trigger_window", state.TriggerWindow,
-		"available_count", state.AvailableCount,
-		"error_code", code,
-	)
-	if cause != nil {
-		return cause
-	}
-	return infraerrors.Conflict(code, "automatic reset credit operation failed")
 }
 
 func (s *OpenAIQuotaAutoResetService) recordAudit(accountID int64, assessment openAIAutoResetAssessment, available int, resultCode string, windowsReset int, errorCode string) {

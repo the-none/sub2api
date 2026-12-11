@@ -702,9 +702,10 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 	}
 	updates := buildOpenAIAutoResetUsageUpdates(usage, now)
 	fresh7d := readOpenAIQuotaUsedPercent(updates, "7d") / 100
-	// Only the latest account's weekly trigger may pull a first attempt ahead of
-	// ExecuteAt; due-time execution never depends on the automatic configuration.
-	earlyClaim := firstAttempt && now.Before(r.ExecuteAt)
+	// Only the latest account's weekly trigger may pull any dispatch ahead of
+	// ExecuteAt, including a retry after a known no-op; due-time execution never
+	// depends on the automatic configuration.
+	earlyClaim := now.Before(r.ExecuteAt)
 	if earlyClaim && !openAIResetReservationEarlyAuthorized(account, fresh7d) {
 		if len(updates) > 0 {
 			if err := s.accounts.UpdateExtra(ctx, accountID, updates); err != nil {
@@ -719,7 +720,11 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 			nextWait = r.ExecuteAt
 		}
 		r.NextCheckAt = &nextWait
-		r.ErrorCode = ""
+		// Prior attempt evidence (AttemptedAt, OnlyNoopAttempts, its error code)
+		// stays as is; a first attempt simply returns to an ordinary wait.
+		if firstAttempt {
+			r.ErrorCode = ""
+		}
 		return true, s.save(ctx, r)
 	}
 	if !openAIResetUsageEligible(usage, now) {
@@ -728,6 +733,8 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 		r.ErrorCode = "OPENAI_RESET_USAGE_TOO_LOW"
 		return true, s.save(ctx, r)
 	}
+	// Evidence of earlier attempts, restored if this claim is withdrawn before dispatch.
+	priorAttemptedAt, priorLastAttemptAt, priorErrorCode := r.AttemptedAt, r.LastAttemptAt, r.ErrorCode
 	if r.AttemptedAt == nil {
 		r.AttemptedAt = &now
 	}
@@ -811,12 +818,17 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 			r.Status, r.AttemptedAt = "pending", nil
 		}
 		r.ErrorCode = reason
-		if reason == openAIResetEarlyCancelledReason {
-			// Back to an ordinary wait for the appointment, not an error state.
-			r.ErrorCode = ""
-		}
 		if reason == "OPENAI_RESET_NOTHING_TO_RESET" || notDispatched {
 			r.OnlyNoopAttempts = onlyNoops
+		}
+		if reason == openAIResetEarlyCancelledReason {
+			// Nothing was sent: back to an ordinary wait for the appointment, with the
+			// evidence of any earlier attempt exactly as it was before this claim.
+			r.Status, r.AttemptedAt, r.LastAttemptAt = "pending", priorAttemptedAt, priorLastAttemptAt
+			r.ErrorCode = ""
+			if !firstAttempt {
+				r.ErrorCode = priorErrorCode
+			}
 		}
 		if r.ErrorCode == "" && reason != openAIResetEarlyCancelledReason {
 			r.ErrorCode = "RESET_REQUEST_FAILED"

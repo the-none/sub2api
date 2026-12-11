@@ -1909,3 +1909,162 @@ func TestOpenAIQuotaAutoResetService_StateWritesAreCompareAndSwap(t *testing.T) 
 		require.True(t, state.AttemptUnconfirmed, "no_credit must not resolve the earlier unconfirmed attempt")
 	})
 }
+
+// TestOpenAIQuotaAutoResetService_PreClaimWritesCompareAgainstObservedState covers
+// the Stage 1 R3 probes: the entry into checking and the no-query cleanup are
+// conditional on the raw state subkey this worker read, so a concurrent winner
+// landing just before either write survives.
+func TestOpenAIQuotaAutoResetService_PreClaimWritesCompareAgainstObservedState(t *testing.T) {
+	liveWinner := func() *OpenAIAutoResetCreditState {
+		return &OpenAIAutoResetCreditState{
+			Status: OpenAIAutoResetStatusFailed, TriggerWindow: "7d", AvailableCount: 1,
+			CheckedAt: time.Now().UTC().Format(time.RFC3339), ErrorCode: "OPENAI_RESET_RESULT_UNCONFIRMED",
+			AttemptCreditHash: "winner-credit", AttemptCycleHash: "winner-cycle", AttemptUnconfirmed: true,
+			RetryAfter: time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339Nano),
+		}
+	}
+	landBeforeNextCAS := func(repo *autoResetTestAccountRepo, winner *OpenAIAutoResetCreditState) *bool {
+		ran := false
+		repo.casHook = func() {
+			ran = true
+			repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, winner)
+		}
+		return &ran
+	}
+
+	t.Run("winner landing before the checking write aborts before the query", func(t *testing.T) {
+		service, repo, quota := newResetThresholdTestFixture(t, nil, 1)
+		winner := liveWinner()
+		hookRan := landBeforeNextCAS(repo, winner)
+		// Even a failing query must not get the chance to overwrite the winner.
+		quota.queryErr = errors.New("upstream EOF")
+
+		require.NoError(t, service.evaluateAccount(context.Background(), 501))
+		require.True(t, *hookRan, "entering checking must write through compare-and-swap")
+		require.Zero(t, quota.queryCalls.Load(), "a lost checking claim must stop before QueryUsage")
+		require.Zero(t, quota.resetCalls.Load())
+		state := repo.stateForTest()
+		require.NotNil(t, state)
+		require.Equal(t, *winner, *state)
+	})
+
+	newCleanupFixture := func(t *testing.T) (*OpenAIQuotaAutoResetService, *autoResetTestAccountRepo, *autoResetTestQuota) {
+		t.Helper()
+		service, repo, quota := newResetThresholdTestFixture(t, &OpenAIAutoResetCreditState{
+			Status: OpenAIAutoResetStatusAvailable, TriggerWindow: "7d", AvailableCount: 1,
+			CheckedAt: time.Now().UTC().Format(time.RFC3339), ErrorCode: "OPENAI_RESET_COOLDOWN",
+		}, 1)
+		// Usage well below every threshold with a fresh snapshot: no query is needed
+		// and only the stale trigger window is cleaned up.
+		repo.setExtraForTest("codex_7d_used_percent", 10.0)
+		return service, repo, quota
+	}
+
+	t.Run("no-query cleanup clears the stale trigger", func(t *testing.T) {
+		service, repo, quota := newCleanupFixture(t)
+		require.NoError(t, service.evaluateAccount(context.Background(), 501))
+		require.Zero(t, quota.queryCalls.Load())
+		state := repo.stateForTest()
+		require.NotNil(t, state)
+		require.Equal(t, OpenAIAutoResetStatusAvailable, state.Status)
+		require.Empty(t, state.TriggerWindow)
+		require.Empty(t, state.ErrorCode)
+	})
+
+	t.Run("winner landing before the no-query cleanup is preserved", func(t *testing.T) {
+		service, repo, quota := newCleanupFixture(t)
+		winner := liveWinner()
+		hookRan := landBeforeNextCAS(repo, winner)
+
+		require.NoError(t, service.evaluateAccount(context.Background(), 501))
+		require.True(t, *hookRan, "the cleanup must write through compare-and-swap")
+		require.Zero(t, quota.queryCalls.Load())
+		state := repo.stateForTest()
+		require.NotNil(t, state)
+		require.Equal(t, *winner, *state, "the stale cleanup must not replace the winner")
+	})
+
+	initialStates := map[string]func(*autoResetTestAccountRepo){
+		"missing key": func(repo *autoResetTestAccountRepo) {
+			repo.mu.Lock()
+			delete(repo.account.Extra, OpenAIAutoResetCreditStateExtraKey)
+			repo.mu.Unlock()
+		},
+		"JSON null": func(repo *autoResetTestAccountRepo) {
+			repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, nil)
+		},
+		"legacy row with unknown fields": func(repo *autoResetTestAccountRepo) {
+			repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, map[string]any{
+				"status": OpenAIAutoResetStatusAvailable, "available_count": 1.0,
+				"checked_at": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), "legacy_field": "kept until replaced",
+			})
+		},
+	}
+	for name, setup := range initialStates {
+		t.Run("checking initializes from "+name, func(t *testing.T) {
+			service, repo, quota := newResetThresholdTestFixture(t, nil, 1)
+			quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "credit-a", ExpiresAt: time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)}}
+			setup(repo)
+			var atQuery *OpenAIAutoResetCreditState
+			quota.onQueryUsage = func() {
+				if atQuery == nil {
+					atQuery = repo.stateForTest()
+				}
+			}
+
+			require.NoError(t, service.evaluateAccount(context.Background(), 501))
+			require.NotZero(t, quota.queryCalls.Load())
+			require.NotNil(t, atQuery)
+			require.Equal(t, OpenAIAutoResetStatusChecking, atQuery.Status)
+			require.Equal(t, int32(1), quota.resetCalls.Load(), "the evaluation must proceed normally after a clean checking entry")
+			state := repo.stateForTest()
+			require.NotNil(t, state)
+			require.Equal(t, OpenAIAutoResetStatusSuccess, state.Status)
+		})
+	}
+}
+
+type autoResetCodeQuota struct {
+	*autoResetTestQuota
+	code    string
+	calls   atomic.Int32
+	onReset func()
+}
+
+func (q *autoResetCodeQuota) ResetCreditTargeted(context.Context, int64, string, string) (*OpenAIQuotaResetResult, error) {
+	q.calls.Add(1)
+	if q.onReset != nil {
+		q.onReset()
+	}
+	return &OpenAIQuotaResetResult{Code: q.code}, nil
+}
+
+// A final write after a dispatched request replaces only this worker's claim.
+func TestOpenAIQuotaAutoResetService_FinalWriteAfterDispatchIsCompareAndSwap(t *testing.T) {
+	service, repo, quota := newResetThresholdTestFixture(t, nil, 1)
+	quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "credit-a", ExpiresAt: time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)}}
+	ambiguous := &autoResetCodeQuota{autoResetTestQuota: quota, code: "unexpected_code"}
+	service.quota = ambiguous
+	winner := &OpenAIAutoResetCreditState{
+		Status: OpenAIAutoResetStatusFailed, TriggerWindow: "7d", AvailableCount: 1,
+		CheckedAt: time.Now().UTC().Format(time.RFC3339), ErrorCode: "OPENAI_RESET_RESULT_UNCONFIRMED",
+		AttemptCreditHash: "winner-credit", AttemptCycleHash: "winner-cycle", AttemptUnconfirmed: true,
+		RetryAfter: time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339Nano),
+	}
+	hookRan := false
+	ambiguous.onReset = func() {
+		repo.mu.Lock()
+		repo.casHook = func() {
+			hookRan = true
+			repo.setExtraForTest(OpenAIAutoResetCreditStateExtraKey, winner)
+		}
+		repo.mu.Unlock()
+	}
+
+	require.NoError(t, service.evaluateAccount(context.Background(), 501))
+	require.Equal(t, int32(1), ambiguous.calls.Load())
+	require.True(t, hookRan, "the post-dispatch final write must go through compare-and-swap")
+	state := repo.stateForTest()
+	require.NotNil(t, state)
+	require.Equal(t, *winner, *state)
+}

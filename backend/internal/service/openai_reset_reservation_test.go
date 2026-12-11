@@ -783,3 +783,103 @@ func TestResetReservationEarlyClaimWithdrawnDuringProcess(t *testing.T) {
 		}
 	}
 }
+
+// TestResetReservationEarlyRetryAfterNoopRequiresWeeklyTrigger: a retry after a
+// definitive no-op is still a dispatch before the appointment, so it needs the
+// latest weekly authorization too. Withdrawal keeps the earlier attempt evidence
+// and leaves the appointment itself to run at ExecuteAt.
+func TestResetReservationEarlyRetryAfterNoopRequiresWeeklyTrigger(t *testing.T) {
+	withdrawals := map[string]func(*autoResetTestAccountRepo){
+		"master switch off": func(repo *autoResetTestAccountRepo) {
+			repo.setExtraForTest(OpenAIAutoResetCreditEnabledExtraKey, false)
+		},
+		"7d condition off": func(repo *autoResetTestAccountRepo) {
+			repo.setExtraForTest(OpenAIAutoResetCredit7dDisabledExtraKey, true)
+		},
+	}
+	for _, stage := range []string{"before the claim", "inside the claim"} {
+		for name, withdraw := range withdrawals {
+			t.Run(stage+"/"+name, func(t *testing.T) {
+				s, repo, accounts, quota := reservationFixture(t)
+				ctx := context.Background()
+				start := s.now().UTC()
+				accounts.account.Extra = map[string]any{
+					OpenAIAutoResetCreditEnabledExtraKey:     true,
+					OpenAIAutoResetCredit7dThresholdExtraKey: 0.9,
+					"codex_7d_used_percent":                  100.0,
+					"codex_usage_updated_at":                 start.Format(time.RFC3339),
+					"codex_7d_reset_at":                      start.Add(time.Hour).Format(time.RFC3339),
+				}
+				quota.usage.RateLimit.PrimaryWindow.UsedPercent = 100
+				outcomes := &reservationOutcomeQuota{autoResetTestQuota: quota, outcome: "nothing_to_reset"}
+				s.quota = outcomes
+				view, err := s.Create(ctx, 12, 20)
+				require.NoError(t, err)
+				require.Equal(t, 40*time.Minute, view.ExecuteAt.Sub(start))
+
+				// The first, authorized early attempt is dispatched and is a no-op.
+				_, err = s.Process(ctx, 12)
+				require.NoError(t, err)
+				require.Equal(t, int32(1), quota.resetCalls.Load())
+				first, err := repo.Get(ctx, 12)
+				require.NoError(t, err)
+				require.NotNil(t, first.AttemptedAt)
+				require.NotNil(t, first.LastAttemptAt)
+				require.True(t, first.OnlyNoopAttempts)
+				require.Equal(t, "OPENAI_RESET_NOTHING_TO_RESET", first.ErrorCode)
+
+				// Past the retry interval, still 29 minutes before the appointment.
+				s.now = func() time.Time { return start.Add(11 * time.Minute) }
+				outcomes.outcome = "ok"
+				hooked := &reservationHookAccounts{autoResetTestAccountRepo: accounts}
+				s.accounts = hooked
+				withdrawn := false
+				if stage == "before the claim" {
+					withdraw(accounts)
+					withdrawn = true
+				} else {
+					// The first account read after this retry is claimed (a newer
+					// LastAttemptAt) is the one inside the execution, before dispatch.
+					hooked.onGet = func(int32) {
+						if claimed, _ := repo.Get(ctx, 12); !withdrawn && claimed != nil && claimed.LastAttemptAt != nil && claimed.LastAttemptAt.After(*first.LastAttemptAt) {
+							withdraw(accounts)
+							withdrawn = true
+						}
+					}
+				}
+				// Let the no-op's 1ms (wall-clock) failed-retry backoff elapse so the
+				// retry reaches the execution callback.
+				time.Sleep(5 * time.Millisecond)
+				_, err = s.Process(ctx, 12)
+				require.NoError(t, err)
+				require.True(t, withdrawn, "the withdrawal must interleave with the retry")
+				require.Equal(t, int32(1), quota.resetCalls.Load(), "a retry must not spend early once weekly spending is withdrawn")
+				r, err := repo.Get(ctx, 12)
+				require.NoError(t, err)
+				require.True(t, r.active())
+				if stage == "inside the claim" {
+					require.Equal(t, "pending", r.Status, "a withdrawn claim is not left resetting")
+				}
+				require.NotNil(t, r.AttemptedAt)
+				require.True(t, r.AttemptedAt.Equal(*first.AttemptedAt), "prior attempt evidence must be preserved")
+				require.NotNil(t, r.LastAttemptAt)
+				require.True(t, r.LastAttemptAt.Equal(*first.LastAttemptAt))
+				require.True(t, r.OnlyNoopAttempts)
+				require.Equal(t, "OPENAI_RESET_NOTHING_TO_RESET", r.ErrorCode)
+				require.NotNil(t, r.NextCheckAt)
+				require.False(t, r.NextCheckAt.After(view.ExecuteAt), "must keep waiting for the appointment")
+
+				// The appointment itself is independent of the automatic trigger.
+				hooked.onGet = nil
+				s.now = func() time.Time { return view.ExecuteAt }
+				time.Sleep(5 * time.Millisecond)
+				_, err = s.Process(ctx, 12)
+				require.NoError(t, err)
+				require.Equal(t, int32(2), quota.resetCalls.Load())
+				r, err = repo.Get(ctx, 12)
+				require.NoError(t, err)
+				require.Equal(t, "completed", r.Status)
+			})
+		}
+	}
+}
