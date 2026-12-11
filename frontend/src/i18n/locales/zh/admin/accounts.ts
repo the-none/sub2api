@@ -1266,6 +1266,9 @@ export default {
       autoResetCredit: {
 	    title: '自动使用重置卡',
 	    hint: '仅在实际用量达到阈值时使用最早到期的可用卡；默认关闭。无卡或失败时账号保持暂停。',
+	    condition5h: '5h 触发',
+	    condition7d: '7d 触发',
+	    conditionRequired: '请至少选择一个自动用卡触发条件。',
 	    threshold5h: '5h 自动用卡阈值(%)',
 	    threshold7d: '7d 自动用卡阈值(%)',
 	    thresholdHint: '仅判断 7 天窗口：用量需达到此阈值且严格超过 20%。兑换尝试至少间隔 10 分钟。5 小时窗口仅按普通暂停规则处理。可填写 0.1–100，默认 100。',

@@ -4162,6 +4162,7 @@ const autoPause5hDisabled = ref(false)
 const autoPause7dDisabled = ref(false)
 const autoResetCreditEnabled = ref(false)
 const autoResetCredit7dThreshold = ref(100)
+const isValidAutoResetThreshold = (value: number) => Number.isFinite(value) && value >= 0.1 && value <= 100
 const upstreamGroupSyncEnabled = ref(false)
 function setUpstreamGroupSync(enabled: boolean) {
   upstreamGroupSyncEnabled.value = enabled
@@ -5777,13 +5778,16 @@ const handleSubmit = async () => {
     appStore.showError(t('admin.accounts.pleaseSelectStatus'))
     return
   }
-	if (autoResetCreditEnabled.value) {
-		const thresholds = [autoResetCredit7dThreshold.value]
-		if (thresholds.some((value) => !Number.isFinite(value) || value < 0.1 || value > 100)) {
-			appStore.showError(t('admin.accounts.autoResetCredit.thresholdInvalid'))
-			return
-		}
-	}
+  if (
+    props.account.platform === 'openai' &&
+    props.account.type === 'oauth' &&
+    !isSparkShadow.value &&
+    autoResetCreditEnabled.value &&
+    !isValidAutoResetThreshold(autoResetCredit7dThreshold.value)
+  ) {
+    appStore.showError(t('admin.accounts.autoResetCredit.thresholdInvalid'))
+    return
+  }
 
   const ollamaMonthlyCreditUsd = isOllamaCreditsAccount.value
     ? parseOllamaMonthlyCreditUsd(editOllamaMonthlyCreditUsd.value)
@@ -6435,7 +6439,16 @@ const handleSubmit = async () => {
 		}
 		if (props.account.type === 'oauth' && !isSparkShadow.value) {
 			newExtra.auto_reset_credit_enabled = autoResetCreditEnabled.value
-			newExtra.auto_reset_credit_7d_threshold = autoResetCredit7dThreshold.value / 100
+			// Fork 策略：只有 7d 能授权用卡，7d 条件始终保持选中；5h 条件不暴露也不改写。
+			newExtra.auto_reset_credit_7d_disabled = false
+			const saved7dThreshold = props.account?.extra?.auto_reset_credit_7d_threshold
+			if (isValidAutoResetThreshold(autoResetCredit7dThreshold.value)) {
+				newExtra.auto_reset_credit_7d_threshold = autoResetCredit7dThreshold.value / 100
+			} else if (typeof saved7dThreshold === 'number' && isValidAutoResetThreshold(saved7dThreshold * 100)) {
+				newExtra.auto_reset_credit_7d_threshold = saved7dThreshold
+			} else {
+				delete newExtra.auto_reset_credit_7d_threshold
+			}
 		}
 		// 运行态只允许后端服务更新，账号编辑不得回写旧状态。
 		delete newExtra.codex_auto_reset_credit_state
@@ -6572,6 +6585,20 @@ const handleSubmit = async () => {
         delete newExtra.upstream_request_id_header
       }
       updatePayload.extra = newExtra
+    }
+
+    if (
+      updatePayload.extra &&
+      typeof updatePayload.extra === 'object' &&
+      !(props.account.platform === 'openai' && props.account.type === 'oauth' && !isSparkShadow.value)
+    ) {
+      const sanitizedExtra = updatePayload.extra as Record<string, unknown>
+      delete sanitizedExtra.auto_reset_credit_enabled
+      delete sanitizedExtra.auto_reset_credit_5h_disabled
+      delete sanitizedExtra.auto_reset_credit_7d_disabled
+      delete sanitizedExtra.auto_reset_credit_5h_threshold
+      delete sanitizedExtra.auto_reset_credit_7d_threshold
+      delete sanitizedExtra.codex_auto_reset_credit_state
     }
 
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
