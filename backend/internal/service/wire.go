@@ -955,6 +955,7 @@ var ProviderSet = wire.NewSet(
 	wire.Bind(new(AccountRuntimeBlocker), new(*OpenAIGatewayService)),
 	NewOAuthService,
 	ProvideClaudeResetCreditService,
+	ProvideClaudeResetReservationService,
 	ProvideOpenAIOAuthService,
 	ProvideGrokOAuthService,
 	wire.Bind(new(GrokOAuthTokenService), new(*GrokOAuthService)),
@@ -1158,9 +1159,9 @@ func ProvideChannelMonitorV2Aggregator(repo ChannelMonitorV2Repository, db *sql.
 // ProvideClaudeResetCreditService wires the Claude reset query and, with the
 // idempotency store and Redis leases, manual redemption.
 // A confirmed reset is reconciled locally through a fresh usage query.
-func ProvideClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService, idem *IdempotencyCoordinator, locks LeaderLockCache, usage *AccountUsageService, rateLimit *RateLimitService) *ClaudeResetCreditService {
+func ProvideClaudeResetCreditService(reservations ClaudeResetReservationRepository, accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService, idem *IdempotencyCoordinator, locks LeaderLockCache, usage *AccountUsageService, rateLimit *RateLimitService) *ClaudeResetCreditService {
 	s := NewClaudeResetCreditService(accounts, tokens, proxies, settings)
-	s.ConfigureRedemption(idem, locks)
+	s.ConfigureRedemption(idem, locks, reservations)
 	s.SetResetReconciler(newClaudeResetReconciler(usage, rateLimit))
 	return s
 }

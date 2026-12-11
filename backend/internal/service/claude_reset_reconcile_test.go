@@ -336,7 +336,7 @@ func TestClaudeResetReconcilerKeepsLimitsRearmedDuringUsageQuery(t *testing.T) {
 	cache.windowStatsCache.Store(int64(7), &windowStatsCache{stats: &WindowStats{}, timestamp: time.Now()})
 	usage := NewAccountUsageService(repo, nil, fetcher, nil, nil, nil, nil, nil, cache, nil, nil)
 
-	newClaudeResetReconciler(usage, rateLimit)(context.Background(), 7, []string{"five_hour", "seven_day", "seven_day_overage_included"})
+	require.NoError(t, newClaudeResetReconciler(usage, rateLimit)(context.Background(), 7, []string{"five_hour", "seven_day", "seven_day_overage_included"}))
 
 	require.Equal(t, 1, fetcher.callCount())
 	require.Equal(t, 1, repo.clearRateLimitCalls)
@@ -360,13 +360,14 @@ func TestClaudeResetRedeemRunsReconcilerOnlyForReset(t *testing.T) {
 			var calls [][]string
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			s.SetResetReconciler(func(reconcileCtx context.Context, id int64, cleared []string) {
+			s.SetResetReconciler(func(reconcileCtx context.Context, id int64, cleared []string) error {
 				require.Equal(t, int64(1), id)
 				cancel() // the admin request goes away mid-reconciliation
 				require.NoError(t, reconcileCtx.Err())
 				_, hasDeadline := reconcileCtx.Deadline()
 				require.True(t, hasDeadline)
 				calls = append(calls, cleared)
+				return nil
 			})
 			_, err := s.Redeem(ctx, 1, "op-reconcile")
 			require.NoError(t, err)

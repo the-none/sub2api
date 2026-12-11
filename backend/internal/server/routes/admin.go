@@ -380,6 +380,10 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.GET("/opencode-go-usage/settings", h.Admin.Account.GetOpenCodeGoUsageSettings)
 		accounts.PUT("/opencode-go-usage/settings", h.Admin.Account.UpdateOpenCodeGoUsageSettings)
 		accounts.GET("/:id", h.Admin.Account.GetByID)
+		accounts.POST("/claude/reset-reservations/batch", h.Admin.Account.GetBatchClaudeResetReservations)
+		accounts.GET("/:id/claude/reset-reservation", h.Admin.Account.GetClaudeResetReservation)
+		accounts.POST("/:id/claude/reset-reservation", h.Admin.Account.CreateClaudeResetReservation)
+		accounts.DELETE("/:id/claude/reset-reservation", h.Admin.Account.CancelClaudeResetReservation)
 		accounts.GET("/:id/claude/reset-credits", h.Admin.Account.ClaudeResetCredits)
 		// Same protection as the Codex reset-quota route (admin auth, audit, compliance guard).
 		accounts.POST("/:id/claude/reset-credits/redeem", h.Admin.Account.RedeemClaudeResetCredit)

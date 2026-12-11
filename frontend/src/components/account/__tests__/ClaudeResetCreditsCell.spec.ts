@@ -2,9 +2,10 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ClaudeResetCreditsCell from '../ClaudeResetCreditsCell.vue'
 import type { Account } from '@/types'
+const getReservation = vi.hoisted(() => vi.fn())
 const getCredits = vi.hoisted(() => vi.fn())
 const redeem = vi.hoisted(() => vi.fn())
-vi.mock('@/api/admin/claudeResetCredits', () => ({ getClaudeResetCredits: getCredits, redeemClaudeResetCredit: redeem }))
+vi.mock('@/api/admin/claudeResetCredits', () => ({ getClaudeResetReservation: getReservation, getClaudeResetCredits: getCredits, redeemClaudeResetCredit: redeem }))
 const t = vi.hoisted(() => vi.fn((key: string, _params?: Record<string, unknown>) => key))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t }) }))
 // Minimal stand-in exposing the dialog's show state and confirm/cancel events.
@@ -40,7 +41,17 @@ async function confirmReset(wrapper: ReturnType<typeof mount>) {
 }
 
 describe('Claude reset credit status', () => {
-  beforeEach(() => { getCredits.mockReset(); redeem.mockReset() })
+  beforeEach(() => { getReservation.mockReset().mockResolvedValue(null); getCredits.mockReset(); redeem.mockReset() })
+
+  it('refreshes the reservation and disables manual redemption on a conflict', async () => {
+    const wrapper = await queried()
+    getReservation.mockResolvedValue({ status: 'pending' })
+    redeem.mockRejectedValue({ reason: 'CLAUDE_RESET_RESERVED' })
+    await confirmReset(wrapper)
+    expect(getReservation).toHaveBeenCalledTimes(2)
+    expect(redeemButton(wrapper).attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('outcome.reserved')
+  })
 
   it('queries only on explicit request and shows count and expiry', async () => {
     getCredits.mockResolvedValue(snapshot)

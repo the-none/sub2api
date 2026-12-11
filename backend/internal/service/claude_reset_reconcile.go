@@ -24,43 +24,46 @@ const (
 
 // claudeResetReconcileFunc runs after an upstream "reset" outcome has been
 // persisted. It must be best effort: the credit is already consumed.
-type claudeResetReconcileFunc func(ctx context.Context, accountID int64, cleared []string)
+type claudeResetReconcileFunc func(ctx context.Context, accountID int64, cleared []string) error
 
 // SetResetReconciler installs the post-reset reconciliation hook.
 func (s *ClaudeResetCreditService) SetResetReconciler(fn claudeResetReconcileFunc) {
 	s.reconcileReset = fn
 }
 
-func (s *ClaudeResetCreditService) reconcileAfterReset(ctx context.Context, accountID int64, outcome *ClaudeResetOutcome) {
+func (s *ClaudeResetCreditService) reconcileAfterReset(ctx context.Context, accountID int64, outcome *ClaudeResetOutcome) error {
 	if s.reconcileReset == nil || outcome == nil || outcome.Outcome != ClaudeResetOutcomeReset || len(outcome.Cleared) == 0 {
-		return
+		return fmt.Errorf("missing Claude reset reconciliation evidence")
 	}
-	reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claudeResetReconcileTimeout)
+	timeout := claudeResetReconcileTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline))
+	}
+	reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	s.reconcileReset(reconcileCtx, accountID, slices.Clone(outcome.Cleared))
+	return s.reconcileReset(reconcileCtx, accountID, slices.Clone(outcome.Cleared))
 }
 
 func newClaudeResetReconciler(usage *AccountUsageService, rateLimit *RateLimitService) claudeResetReconcileFunc {
 	if usage == nil || rateLimit == nil {
 		return nil
 	}
-	return func(ctx context.Context, accountID int64, cleared []string) {
+	return func(ctx context.Context, accountID int64, cleared []string) error {
 		// Snapshot the limits before querying usage: only these generations are
 		// covered by the fresh evidence. A 429 recorded while the query runs is
 		// newer than that evidence and must survive.
 		observed, err := rateLimit.accountRepo.GetByID(ctx, accountID)
-		if err != nil || observed == nil {
-			slog.Warn("claude_reset_reconcile_account_load_failed", "account_id", accountID, "error", err)
-			return
+		if err != nil || observed == nil || observed.Platform != PlatformAnthropic || observed.Type != AccountTypeOAuth {
+			return fmt.Errorf("reset recovery account unavailable")
 		}
 		info, err := usage.RefreshClaudeUsageAfterReset(ctx, accountID)
 		if err != nil || info == nil {
-			slog.Warn("claude_reset_reconcile_usage_refresh_failed", "account_id", accountID, "error", err)
-			return
+			return fmt.Errorf("reset recovery usage unavailable")
 		}
-		if err := rateLimit.ReconcileClaudeReset(ctx, observed, cleared, info); err != nil {
-			slog.Warn("claude_reset_reconcile_failed", "account_id", accountID, "error", err)
+		if slices.Contains(cleared, "seven_day_overage_included") && observed.isRateLimitActiveForKey(anthropicFableRateLimitKey) && info.SevenDayFable == nil {
+			return fmt.Errorf("missing fresh Fable usage")
 		}
+		return rateLimit.ReconcileClaudeReset(ctx, observed, cleared, info)
 	}
 }
 
@@ -79,9 +82,12 @@ func (s *AccountUsageService) RefreshClaudeUsageAfterReset(ctx context.Context, 
 	if account == nil || !account.CanGetUsage() {
 		return nil, fmt.Errorf("account %d does not support Claude usage query", accountID)
 	}
-	resp, err := s.fetchOAuthUsageRaw(ctx, account)
+	resp, err := s.fetchClaudeUsage(ctx, account, true)
 	if err != nil {
 		return nil, err
+	}
+	if resp == nil {
+		return nil, fmt.Errorf("missing fresh Claude usage")
 	}
 	fetchedAt := time.Now()
 	if s.cache != nil {
@@ -120,7 +126,7 @@ func (s *AccountUsageService) cachedClaudeUsageSince(accountID int64, since time
 // Temporary-unschedulable, overload, and admin threshold pauses are left alone.
 func (s *RateLimitService) ReconcileClaudeReset(ctx context.Context, observed *Account, cleared []string, usage *UsageInfo) error {
 	if s == nil || s.accountRepo == nil || observed == nil || usage == nil {
-		return nil
+		return fmt.Errorf("missing Claude reset recovery evidence")
 	}
 	if observed.Platform != PlatformAnthropic || observed.Type != AccountTypeOAuth {
 		return nil

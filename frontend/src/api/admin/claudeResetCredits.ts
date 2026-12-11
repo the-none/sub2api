@@ -45,3 +45,102 @@ export async function redeemClaudeResetCredit(id: number, idempotencyKey: string
   })
   return data
 }
+
+export interface ClaudeResetReservation {
+  id: string
+  status: 'pending' | 'resetting' | 'unknown' | 'consumed' | 'completed' | 'cancelled' | 'expired' | 'unavailable' | 'invalidated' | 'unconfirmed'
+  expires_at: string
+  execute_at: string
+  created_at: string
+  updated_at: string
+  attempted_at?: string
+  consumed_at?: string
+  error_code?: string
+}
+
+type PendingResetReservationLookup = {
+  id: number
+  resolve: (value: ClaudeResetReservation | null) => void
+  reject: (reason?: unknown) => void
+}
+
+let pendingResetReservationQueue: PendingResetReservationLookup[] = []
+let resetReservationFlushScheduled = false
+
+async function flushResetReservationQueue() {
+  resetReservationFlushScheduled = false
+  const batch = pendingResetReservationQueue
+  pendingResetReservationQueue = []
+  if (batch.length === 0) return
+
+  const byId = new Map<number, PendingResetReservationLookup[]>()
+  for (const item of batch) {
+    const waiters = byId.get(item.id)
+    if (waiters) waiters.push(item)
+    else byId.set(item.id, [item])
+  }
+  const uniqueIds = Array.from(byId.keys())
+  if (uniqueIds.length === 1) {
+    const id = uniqueIds[0]!
+    try {
+      const { data } = await apiClient.get<ClaudeResetReservation | null>(`/admin/accounts/${id}/claude/reset-reservation`)
+      for (const waiter of byId.get(id) ?? []) {
+        waiter.resolve(data)
+      }
+    } catch (error) {
+      for (const waiter of byId.get(id) ?? []) {
+        waiter.reject(error)
+      }
+    }
+    return
+  }
+
+  const chunkSize = 200
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize)
+    try {
+      const { data } = await apiClient.post<Record<string, ClaudeResetReservation | null>>(
+        '/admin/accounts/claude/reset-reservations/batch',
+        { account_ids: chunk }
+      )
+      for (const id of chunk) {
+        const value = data?.[String(id)] ?? null
+        for (const waiter of byId.get(id) ?? []) {
+          waiter.resolve(value)
+        }
+      }
+    } catch (error) {
+      for (const id of chunk) {
+        for (const waiter of byId.get(id) ?? []) {
+          waiter.reject(error)
+        }
+      }
+    }
+  }
+}
+
+export function getClaudeResetReservation(id: number): Promise<ClaudeResetReservation | null> {
+  return new Promise((resolve, reject) => {
+    pendingResetReservationQueue.push({ id, resolve, reject })
+    if (!resetReservationFlushScheduled) {
+      resetReservationFlushScheduled = true
+      queueMicrotask(() => {
+        void flushResetReservationQueue()
+      })
+    }
+  })
+}
+
+export async function createClaudeResetReservation(id: number, leadMinutes: number): Promise<ClaudeResetReservation> {
+  const { data } = await apiClient.post<ClaudeResetReservation>(
+    `/admin/accounts/${id}/claude/reset-reservation`, { lead_minutes: leadMinutes }, { timeout: 60_000 }
+  )
+  return data
+}
+
+export async function cancelClaudeResetReservation(id: number, reservationID: string): Promise<ClaudeResetReservation> {
+  const { data } = await apiClient.delete<ClaudeResetReservation>(
+    `/admin/accounts/${id}/claude/reset-reservation`, { data: { id: reservationID } }
+  )
+  return data
+}

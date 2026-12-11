@@ -36,14 +36,18 @@ func TestClaudeResetRedeemRouteMatchesCodexResetProtection(t *testing.T) {
 	codex := "/api/v1/admin/openai/accounts/1/reset-quota"
 	claude := "/api/v1/admin/accounts/1/claude/reset-credits/redeem"
 	reservation := "/api/v1/admin/openai/accounts/1/reset-reservation"
-	for _, path := range []string{codex, claude, reservation} {
+	claudeReservation := "/api/v1/admin/accounts/1/claude/reset-reservation"
+	batch := "/api/v1/admin/accounts/claude/reset-reservations/batch"
+	for _, route := range []struct{ method, path string }{{"POST", codex}, {"POST", claude}, {"POST", reservation}, {"POST", batch}, {"GET", claudeReservation}, {"POST", claudeReservation}, {"DELETE", claudeReservation}} {
+		path := route.path
 		for _, auth := range []string{"", "Bearer user-token"} {
 			recorder := httptest.NewRecorder()
-			request := httptest.NewRequest(http.MethodPost, path, nil)
+			request := httptest.NewRequest(route.method, path, nil)
 			if auth != "" {
 				request.Header.Set("Authorization", auth)
 			}
 			router.ServeHTTP(recorder, request)
+			require.Equal(t, chains["/api/v1/admin/openai/accounts/:id/reset-quota"], chains[strings.Replace(path, "/1/", "/:id/", 1)])
 			if auth == "" {
 				require.Equal(t, http.StatusUnauthorized, recorder.Code, path)
 			} else {

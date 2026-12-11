@@ -102,6 +102,8 @@
       {{ redeemFeedback.text }}
     </div>
 
+    <ClaudeResetReservationCell v-if="visible" ref="reservationCell" :account="account" @active="reservationActive = $event" />
+
     <ConfirmDialog
       v-if="visible"
       :show="showRedeemConfirm"
@@ -126,12 +128,15 @@ import {
   type ClaudeResetCredits,
   type ClaudeResetOutcome
 } from '@/api/admin/claudeResetCredits'
+import ClaudeResetReservationCell from './ClaudeResetReservationCell.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 
 const props = defineProps<{ account: Account }>()
 // Fired after a redemption attempt so the parent can refresh the usage row.
 const emit = defineEmits<{ redeemed: [outcome: ClaudeResetOutcome] }>()
 const { t } = useI18n()
+const reservationCell = ref<InstanceType<typeof ClaudeResetReservationCell> | null>(null)
+const reservationActive = ref(false)
 const status = ref<ClaudeResetCredits | null>(null)
 const loading = ref(false)
 const error = ref(false)
@@ -147,6 +152,7 @@ const visible = computed(() => props.account.platform === 'anthropic' && props.a
 
 watch(() => [props.account.id, props.account.platform, props.account.type], () => {
   generation++
+  reservationActive.value = false
   status.value = null
   loading.value = false
   error.value = false
@@ -214,9 +220,10 @@ const countButtonTitle = computed(() => {
   ].join('\n')
 })
 
-const canRedeem = computed(() => (status.value?.available_count ?? 0) > 0)
+const canRedeem = computed(() => !reservationActive.value && (status.value?.available_count ?? 0) > 0)
 
 const redeemButtonTitle = computed(() => {
+  if (reservationActive.value) return t('admin.accounts.claudeResetCredits.outcome.reserved')
   if (!status.value) return t('admin.accounts.claudeResetCredits.resetTooltipNeedQuery')
   if (!canRedeem.value) return t('admin.accounts.claudeResetCredits.resetTooltipNone')
   return t('admin.accounts.claudeResetCredits.resetTooltipReady')
@@ -273,12 +280,14 @@ function outcomeFeedback(result: ClaudeResetOutcome): { kind: 'success' | 'warni
 }
 
 // Refusals issued before any claim was sent: the next attempt is a new confirmation.
-const preClaimRefusals = new Set(['CLAUDE_RESET_BUSY', 'CLAUDE_RESET_NOT_AVAILABLE', 'CLAUDE_RESET_UNRESOLVED', 'CLAUDE_RESET_UPSTREAM_UNAVAILABLE'])
+const preClaimRefusals = new Set(['CLAUDE_RESET_RESERVED', 'CLAUDE_RESET_COOLDOWN', 'CLAUDE_RESET_BUSY', 'CLAUDE_RESET_NOT_AVAILABLE', 'CLAUDE_RESET_UNRESOLVED', 'CLAUDE_RESET_UPSTREAM_UNAVAILABLE'])
 
 function errorText(e: unknown): string {
   const err = e as { reason?: string; message?: string }
   switch (err?.reason) {
     case 'CLAUDE_RESET_UNRESOLVED': return t('admin.accounts.claudeResetCredits.outcome.unknown')
+    case 'CLAUDE_RESET_RESERVED': return t('admin.accounts.claudeResetCredits.outcome.reserved')
+    case 'CLAUDE_RESET_COOLDOWN': return t('admin.accounts.claudeResetCredits.outcome.cooldown')
     case 'CLAUDE_RESET_BUSY': return t('admin.accounts.claudeResetCredits.outcome.busy')
     case 'CLAUDE_RESET_NOT_AVAILABLE': return t('admin.accounts.claudeResetCredits.outcome.notAvailable')
     case 'CLAUDE_RESET_UPSTREAM_UNAVAILABLE': return t('admin.accounts.claudeResetCredits.outcome.unavailable')
@@ -308,6 +317,10 @@ async function confirmRedeem() {
   } catch (e) {
     if (current !== generation) return
     // Transport or unknown errors keep the key so a retry replays server-side.
+    if ((e as { reason?: string })?.reason === 'CLAUDE_RESET_RESERVED') {
+      reservationActive.value = true
+      void reservationCell.value?.refreshAfterConflict()
+    }
     if (preClaimRefusals.has((e as { reason?: string })?.reason ?? '')) pendingKey = null
     redeemFeedback.value = { kind: 'error', text: errorText(e) }
   } finally {

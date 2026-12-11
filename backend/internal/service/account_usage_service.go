@@ -330,11 +330,13 @@ type ClaudeUsageResponse struct {
 
 // ClaudeUsageFetchOptions 包含获取 Claude 用量数据所需的所有选项
 type ClaudeUsageFetchOptions struct {
-	AccessToken string                  // OAuth access token
-	ProxyURL    string                  // 代理 URL（可选）
-	AccountID   int64                   // 账号 ID（用于连接池隔离）
-	TLSProfile  *tlsfingerprint.Profile // TLS 指纹 Profile（nil 表示不启用）
-	Fingerprint *Fingerprint            // 缓存的指纹信息（User-Agent 等）
+	// VerifyWindows requires explicit numeric usage before changing local scheduling state after a reset.
+	VerifyWindows bool
+	AccessToken   string                  // OAuth access token
+	ProxyURL      string                  // 代理 URL（可选）
+	AccountID     int64                   // 账号 ID（用于连接池隔离）
+	TLSProfile    *tlsfingerprint.Profile // TLS 指纹 Profile（nil 表示不启用）
+	Fingerprint   *Fingerprint            // 缓存的指纹信息（User-Agent 等）
 }
 
 // ClaudeUsageFetcher fetches usage data from Anthropic OAuth API
@@ -2028,6 +2030,10 @@ func mergeAccountDailyUpstreamErrors(stats *usagestats.AccountUsageStatsResponse
 // 如果账号开启了 TLS 指纹，则使用 TLS 指纹伪装
 // 如果有缓存的 Fingerprint，则使用缓存的 User-Agent 等信息
 func (s *AccountUsageService) fetchOAuthUsageRaw(ctx context.Context, account *Account) (*ClaudeUsageResponse, error) {
+	return s.fetchClaudeUsage(ctx, account, false)
+}
+
+func (s *AccountUsageService) fetchClaudeUsage(ctx context.Context, account *Account, verifyWindows bool) (*ClaudeUsageResponse, error) {
 	accessToken := account.GetCredential("access_token")
 	if accessToken == "" {
 		return nil, fmt.Errorf("no access token available")
@@ -2040,10 +2046,11 @@ func (s *AccountUsageService) fetchOAuthUsageRaw(ctx context.Context, account *A
 
 	// 构建完整的选项
 	opts := &ClaudeUsageFetchOptions{
-		AccessToken: accessToken,
-		ProxyURL:    proxyURL,
-		AccountID:   account.ID,
-		TLSProfile:  s.tlsFPProfileService.ResolveTLSProfile(account),
+		VerifyWindows: verifyWindows,
+		AccessToken:   accessToken,
+		ProxyURL:      proxyURL,
+		AccountID:     account.ID,
+		TLSProfile:    s.tlsFPProfileService.ResolveTLSProfile(account),
 	}
 
 	// 尝试获取缓存的 Fingerprint（包含 User-Agent 等信息）

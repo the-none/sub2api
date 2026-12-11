@@ -614,6 +614,33 @@ export default {
         cacheFailed: '实时次数已获取，但缓存保存失败，请重新查询。',
         refreshFailed: '邀请已发送，但剩余次数刷新失败，请重新查询。'
       },
+      claudeResetReservation: {
+        title: '预约 Claude 重置',
+        description: '预约上游指定的下一张重置券的一次额度。默认提前 20 分钟检查，到期前 90 秒停止兑换。',
+        coordination: '预约生效期间，同一组织暂停手动兑换。',
+        usageHint: '若重置券要求触达限额，须先达到限额；否则至少一个支持重置的窗口用量须超过 20%。',
+        leadMinutes: '提前检查（20–1440 分钟，以 20 分钟为单位）',
+        cooldownHint: '等待兑换冷却结束。',
+        expires: '重置券到期时间：{time}',
+        executes: '开始检查时间：{time}',
+        schedule: '预约一次重置',
+        cancel: '取消预约',
+        unknownHint: '兑换结果尚未确认，系统暂时阻止此组织继续兑换。',
+        recoveryHint: '已确认兑换，正在刷新本地用量与调度状态。',
+        localRecoveryUnconfirmed: '已兑换额度，本地恢复未确认。',
+        states: {
+          pending: '已预约 reset',
+          resetting: '正在确认兑换',
+          unknown: '兑换结果待核对',
+          consumed: '已兑换，恢复中',
+          completed: '预约已完成',
+          cancelled: '预约已取消',
+          expired: '预约已过期',
+          unavailable: '目标 reset 已不可用',
+          invalidated: '预约已失效',
+          unconfirmed: '未确认'
+        }
+      },
       resetReservation: {
         title: '到期前使用 reset',
         description: '一次性预约当前最早到期的一张 reset，默认提前 20 分钟检查。仅在 7 天窗口用量严格超过 20% 时才尝试兑换，每次检查及兑换尝试至少间隔 10 分钟。是否可重置仍由上游判定；成功或失效后不会转用下一张。',
@@ -1248,6 +1275,7 @@ export default {
 	      sevenDayOverage: '7d 超额'
 	    },
 	    outcome: {
+	      reserved: '此组织已有生效中的预约，暂时无法手动兑换。',
 	      reset: '重置成功，已清除：{windows}',
 	      alreadyUsed: '该重置已被使用，正在刷新确认',
 	      cooldown: '重置处于冷却中，请稍后再试',

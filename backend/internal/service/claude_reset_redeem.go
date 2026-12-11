@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -19,12 +20,13 @@ import (
 )
 
 const (
-	claudeResetOperationScope = "claude_reset_redeem"
-	claudeResetFenceScope     = "claude_reset_org_fence"
-	claudeResetProfileURL     = "https://api.anthropic.com/api/oauth/profile"
-	claudeResetRedeemURLFmt   = "https://api.anthropic.com/api/organizations/%s/reset_rate_limits"
-	claudeResetLeaseTTL       = 90 * time.Second
-	claudeResetRecordTTL      = 365 * 24 * time.Hour
+	claudeResetOperationScope   = "claude_reset_redeem"
+	claudeResetFenceScope       = "claude_reset_org_fence"
+	claudeResetProfileURL       = "https://api.anthropic.com/api/oauth/profile"
+	claudeResetRedeemURLFmt     = "https://api.anthropic.com/api/organizations/%s/reset_rate_limits"
+	claudeResetLeaseTTL         = 90 * time.Second
+	claudeResetOperationTimeout = 65 * time.Second
+	claudeResetRecordTTL        = 365 * 24 * time.Hour
 	// An unconfirmed claim blocks every further redemption of the organization until
 	// the upstream outcome has certainly settled; after that a fresh query is
 	// authoritative again (a consumed credit shows up as a lower count or cooldown).
@@ -68,14 +70,19 @@ type ClaudeResetOutcome struct {
 // claudeResetFence is stored in the idempotency table, one row per provider
 // organization, so duplicate local accounts share it and account edits cannot erase it.
 type claudeResetFence struct {
-	Operation string    `json:"operation"`
-	Outcome   string    `json:"outcome"`
-	Reason    string    `json:"reason,omitempty"`
-	At        time.Time `json:"at"`
+	Operation     string     `json:"operation"`
+	Outcome       string     `json:"outcome"`
+	Reason        string     `json:"reason,omitempty"`
+	At            time.Time  `json:"at"`
+	Slot          string     `json:"slot,omitempty"`
+	Attempt       int        `json:"attempt,omitempty"`
+	Cleared       []string   `json:"cleared,omitempty"`
+	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
 }
 
 // ConfigureRedemption enables Redeem. Without both stores Redeem refuses to run.
-func (s *ClaudeResetCreditService) ConfigureRedemption(idem *IdempotencyCoordinator, locks LeaderLockCache) {
+func (s *ClaudeResetCreditService) ConfigureRedemption(idem *IdempotencyCoordinator, locks LeaderLockCache, reservations ClaudeResetReservationRepository) {
+	s.reservations = reservations
 	s.idempotency = idem
 	s.locks = locks
 }
@@ -91,20 +98,22 @@ func (s *ClaudeResetCreditService) Redeem(ctx context.Context, id int64, key str
 	if err != nil {
 		return nil, err
 	}
-	if s.idempotency == nil || s.idempotency.repo == nil || s.locks == nil {
-		return nil, ErrIdempotencyStoreUnavail
+	ctx, cancel := context.WithTimeout(ctx, claudeResetOperationTimeout)
+	defer cancel()
+	session, release, err := s.lockOrganization(ctx, id, true)
+	if err != nil {
+		return nil, err
 	}
-	// Validate before entering the idempotency scope so a deleted or converted
-	// account never replays. No token is stored anywhere.
-	if _, _, _, err = s.account(ctx, id); err != nil {
+	defer release()
+	if err = s.guardReservation(ctx, id, session.orgHash); err != nil {
 		return nil, err
 	}
 	operation := HashIdempotencyKey(fmt.Sprintf("claude-reset:%d:%s", id, normalized))
 	result, err := s.idempotency.Execute(ctx, IdempotencyExecuteOptions{
 		Scope: claudeResetOperationScope, ActorScope: fmt.Sprintf("account:%d", id), Method: http.MethodPost,
 		Route: "/admin/accounts/:id/claude/reset-credits/redeem", IdempotencyKey: operation,
-		Payload: map[string]any{"account_id": id}, TTL: claudeResetRecordTTL, RequireKey: true, ExecutionTimeout: 60 * time.Second,
-	}, func(exec context.Context) (any, error) { return s.redeemOnce(exec, id, operation) })
+		Payload: map[string]any{"account_id": id}, TTL: claudeResetRecordTTL, RequireKey: true, ExecutionTimeout: remainingClaudeResetLease(ctx),
+	}, func(exec context.Context) (any, error) { return s.redeemOnce(exec, session, operation) })
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +128,13 @@ func (s *ClaudeResetCreditService) Redeem(ctx context.Context, id int64, key str
 	outcome.Replayed = outcome.Replayed || result.Replayed
 	// Outside the idempotent execution and leases: reconciliation is itself
 	// idempotent, so a replayed reset may safely run it again.
-	s.reconcileAfterReset(ctx, id, &outcome)
+	release()
+	if outcome.Outcome != ClaudeResetOutcomeUnknown {
+		if fresh, e := s.fetchBlock(ctx, session.token, session.proxy); e == nil {
+			outcome.Credits = projectClaudeResetCredits(fresh, s.now())
+		}
+	}
+	_ = s.reconcileAfterReset(ctx, id, &outcome)
 	return &outcome, nil
 }
 
@@ -138,14 +153,29 @@ func (s *ClaudeResetCreditService) lease(ctx context.Context, key, owner string)
 	}, nil
 }
 
-func (s *ClaudeResetCreditService) redeemOnce(ctx context.Context, id int64, operation string) (*ClaudeResetOutcome, error) {
-	owner := uuid.NewString()
-	release, err := s.lease(ctx, fmt.Sprintf("claude:reset-credit:account:%d", id), owner)
-	if err != nil {
-		return nil, err
+// Detached coordinator work must finish within the original account lease.
+func remainingClaudeResetLease(ctx context.Context) time.Duration {
+	deadline, _ := ctx.Deadline()
+	if remaining := time.Until(deadline); remaining > 0 {
+		return remaining
 	}
-	defer release()
-	_, token, proxy, err := s.account(ctx, id)
+	return time.Nanosecond
+}
+
+type claudeResetSession struct {
+	account                    *Account
+	token, proxy, org, orgHash string
+}
+
+func (s *ClaudeResetCreditService) lockAccount(ctx context.Context, id int64, owner string) (func(), error) {
+	if s.idempotency == nil || s.idempotency.repo == nil || s.locks == nil || s.reservations == nil {
+		return nil, ErrIdempotencyStoreUnavail
+	}
+	return s.lease(ctx, fmt.Sprintf("claude:reset-credit:account:%d", id), owner)
+}
+
+func (s *ClaudeResetCreditService) profileSession(ctx context.Context, id int64) (*claudeResetSession, error) {
+	a, token, proxy, err := s.account(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -153,38 +183,99 @@ func (s *ClaudeResetCreditService) redeemOnce(ctx context.Context, id int64, ope
 	if err != nil {
 		return nil, err
 	}
-	orgHash := HashIdempotencyKey("claude-org:" + org)
-	releaseOrg, err := s.lease(ctx, "claude:reset-credit:organization:"+orgHash, owner)
-	if err != nil {
-		return nil, err
-	}
-	defer releaseOrg()
+	return &claudeResetSession{account: a, token: token, proxy: proxy, org: org, orgHash: HashIdempotencyKey("claude-org:" + org)}, nil
+}
 
-	fence, err := s.loadFence(ctx, orgHash)
+func (s *ClaudeResetCreditService) lockOrganization(ctx context.Context, id int64, checkDirect bool) (*claudeResetSession, func(), error) {
+	owner := uuid.NewString()
+	releaseAccount, err := s.lockAccount(ctx, id, owner)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	// A revoked token must not hide an existing direct reservation from manual Redeem.
+	if checkDirect {
+		direct, err := s.reservations.Get(ctx, id)
+		if err != nil {
+			releaseAccount()
+			return nil, nil, ErrIdempotencyStoreUnavail
+		}
+		if direct.active() {
+			releaseAccount()
+			return nil, nil, errClaudeReserved
+		}
+	}
+	session, err := s.profileSession(ctx, id)
+	if err != nil {
+		releaseAccount()
+		return nil, nil, err
+	}
+	releaseOrg, err := s.lease(ctx, "claude:reset-credit:organization:"+session.orgHash, owner)
+	if err != nil {
+		releaseAccount()
+		return nil, nil, err
+	}
+	return session, sync.OnceFunc(func() { releaseOrg(); releaseAccount() }), nil
+}
+
+func (s *ClaudeResetCreditService) guardReservation(ctx context.Context, id int64, orgHash string) error {
+	direct, err := s.reservations.Get(ctx, id)
+	if err != nil {
+		return ErrIdempotencyStoreUnavail
+	}
+	if direct.active() {
+		return errClaudeReserved
+	}
+	shared, err := s.reservations.GetActiveByIdentity(ctx, orgHash)
+	if err != nil {
+		return ErrIdempotencyStoreUnavail
+	}
+	if shared.active() {
+		return errClaudeReserved
+	}
+	return nil
+}
+
+func (s *ClaudeResetCreditService) readFence(ctx context.Context, orgHash string) (int64, claudeResetFence, error) {
+	row, err := s.loadFence(ctx, orgHash)
 	var prior claudeResetFence
-	if fence.ResponseBody != nil {
-		if json.Unmarshal([]byte(*fence.ResponseBody), &prior) != nil || prior.Operation == "" {
-			return nil, infraerrors.Conflict("CLAUDE_RESET_UNRESOLVED", "previous reset requires reconciliation")
-		}
-		if prior.Operation == operation {
-			// A crashed or interrupted attempt of this same confirmation: never resend.
-			return &ClaudeResetOutcome{Outcome: prior.Outcome, Reason: prior.Reason, Replayed: true}, nil
-		}
-		if prior.Outcome == ClaudeResetOutcomeUnknown && prior.Reason == claudeResetReasonUnavailable {
-			if s.now().Before(prior.At.Add(claudeResetUnavailableFenceTTL)) {
-				return nil, infraerrors.Conflict("CLAUDE_RESET_UPSTREAM_UNAVAILABLE", "reset service was unavailable; retry after a while")
+	if err != nil {
+		return 0, prior, err
+	}
+	if row.ResponseBody != nil && (json.Unmarshal([]byte(*row.ResponseBody), &prior) != nil || prior.Operation == "" || prior.At.IsZero()) {
+		return 0, prior, infraerrors.Conflict("CLAUDE_RESET_UNRESOLVED", "previous reset requires reconciliation")
+	}
+	return row.ID, prior, nil
+}
+func (f claudeResetFence) blocked(now time.Time) error {
+	if f.Outcome == ClaudeResetOutcomeUnknown {
+		if f.Reason == claudeResetReasonUnavailable {
+			if now.Before(f.At.Add(claudeResetUnavailableFenceTTL)) {
+				return infraerrors.Conflict("CLAUDE_RESET_UPSTREAM_UNAVAILABLE", "reset service is temporarily unavailable")
 			}
-		} else if prior.Outcome == ClaudeResetOutcomeUnknown && s.now().Before(prior.At.Add(claudeResetUnknownFenceTTL)) {
-			return nil, infraerrors.Conflict("CLAUDE_RESET_UNRESOLVED", "previous reset outcome is unconfirmed; redemption is blocked for now")
+		} else if now.Before(f.At.Add(claudeResetUnknownFenceTTL)) {
+			return infraerrors.Conflict("CLAUDE_RESET_UNRESOLVED", "previous reset outcome is unconfirmed")
 		}
 	}
+	if f.Slot != "" && f.CooldownUntil != nil && now.Before(*f.CooldownUntil) {
+		return infraerrors.Conflict("CLAUDE_RESET_COOLDOWN", "reset cooldown is active")
+	}
+	return nil
+}
 
+func (s *ClaudeResetCreditService) redeemOnce(ctx context.Context, session *claudeResetSession, operation string) (*ClaudeResetOutcome, error) {
+	fenceID, prior, err := s.readFence(ctx, session.orgHash)
+	if err != nil {
+		return nil, err
+	}
+	if prior.Operation == operation {
+		return &ClaudeResetOutcome{Outcome: prior.Outcome, Reason: prior.Reason, Cleared: prior.Cleared, CooldownUntil: prior.CooldownUntil, Replayed: true}, nil
+	}
+	if err = prior.blocked(s.now()); err != nil {
+		return nil, err
+	}
 	// Fresh eligibility check right before the irreversible call; the server alone
 	// picks the grant, and only the upstream next grant can qualify.
-	block, err := s.fetchBlock(ctx, token, proxy)
+	block, err := s.fetchBlock(ctx, session.token, session.proxy)
 	if err != nil {
 		return nil, err
 	}
@@ -201,26 +292,32 @@ func (s *ClaudeResetCreditService) redeemOnce(ctx context.Context, id int64, ope
 		return nil, infraerrors.Conflict("CLAUDE_RESET_NOT_AVAILABLE", "no reset is redeemable right now")
 	}
 
-	// Persist the unknown marker before sending: a crash after this point blocks
-	// both a resend and another credit until the fence settles.
-	marker := claudeResetFence{Operation: operation, Outcome: ClaudeResetOutcomeUnknown, Reason: "claim_unconfirmed", At: s.now().UTC()}
-	if err = s.persistFence(ctx, fence.ID, marker); err != nil {
+	marker, err := s.dispatch(ctx, session, grant.ID, HashIdempotencyKey("claude-manual-request:v1:"+operation), fenceID, claudeResetFence{Operation: operation}, time.Time{})
+	if err != nil {
 		return nil, err
 	}
-	outcome := s.claim(ctx, token, proxy, org, grant.ID, operation)
-	marker.Outcome, marker.Reason = outcome.Outcome, outcome.Reason
+	return &ClaudeResetOutcome{Outcome: marker.Outcome, Reason: marker.Reason, Cleared: marker.Cleared, CooldownUntil: marker.CooldownUntil}, nil
+}
+
+// dispatch journals uncertainty before sending the POST. Only sanitized evidence
+// leaves this function. The wire request ID never enters either durable store.
+func (s *ClaudeResetCreditService) dispatch(ctx context.Context, session *claudeResetSession, grantID, requestID string, fenceID int64, marker claudeResetFence, cutoff time.Time) (claudeResetFence, error) {
+	marker.Outcome, marker.Reason, marker.At = ClaudeResetOutcomeUnknown, "claim_unconfirmed", s.now().UTC()
+	if err := s.persistFence(ctx, fenceID, marker); err != nil {
+		return marker, err
+	}
+	outcome := &ClaudeResetOutcome{Outcome: ClaudeResetOutcomeNotLimited}
+	if cutoff.IsZero() || s.now().Before(cutoff) {
+		outcome = s.claim(ctx, session.token, session.proxy, session.org, grantID, requestID)
+	}
+	marker.At = s.now().UTC()
+	marker.Outcome, marker.Reason, marker.Cleared, marker.CooldownUntil = outcome.Outcome, outcome.Reason, outcome.Cleared, outcome.CooldownUntil
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	persistErr := s.persistFence(persistCtx, fence.ID, marker)
-	cancel()
-	if persistErr != nil {
-		return &ClaudeResetOutcome{Outcome: ClaudeResetOutcomeUnknown, Reason: "result_persistence_failed"}, nil
+	defer cancel()
+	if err := s.persistFence(persistCtx, fenceID, marker); err != nil {
+		marker.Outcome, marker.Reason, marker.Cleared = ClaudeResetOutcomeUnknown, "result_persistence_failed", nil
 	}
-	if outcome.Outcome != ClaudeResetOutcomeUnknown {
-		if fresh, e := s.fetchBlock(ctx, token, proxy); e == nil {
-			outcome.Credits = projectClaudeResetCredits(fresh, s.now())
-		}
-	}
-	return outcome, nil
+	return marker, nil
 }
 
 func (s *ClaudeResetCreditService) loadFence(ctx context.Context, orgHash string) (*IdempotencyRecord, error) {
@@ -311,7 +408,8 @@ func (s *ClaudeResetCreditService) claim(ctx context.Context, token, proxy, org,
 		Cleared       []string   `json:"cleared"`
 		CooldownUntil *time.Time `json:"cooldown_until"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result) != nil {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &result) != nil {
 		return unknown
 	}
 	reason := ""

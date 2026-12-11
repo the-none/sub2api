@@ -14,6 +14,9 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 )
 
+// The provider controls labels, window names and blocking reasons. Drop values
+// containing a private identifier before projecting them into an admin view.
+var claudeResetPrivateID = regexp.MustCompile(`(?i)[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
 var claudeResetGrantIDPattern = regexp.MustCompile(`^[a-z0-9_-]{1,40}$`)
 
 const claudeResetUsageURL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
@@ -78,8 +81,9 @@ type ClaudeResetCreditService struct {
 	now      func() time.Time
 
 	// Redemption only; both are mandatory and never fail open.
-	idempotency *IdempotencyCoordinator
-	locks       LeaderLockCache
+	idempotency  *IdempotencyCoordinator
+	locks        LeaderLockCache
+	reservations ClaudeResetReservationRepository
 
 	// Optional post-reset local reconciliation (claude_reset_reconcile.go).
 	reconcileReset claudeResetReconcileFunc
@@ -190,6 +194,27 @@ func (s *ClaudeResetCreditService) Query(ctx context.Context, id int64) (*Claude
 	return s.query(ctx, id)
 }
 
+func (b *claudeResetBlock) publicValue(value string) bool {
+	if claudeResetPrivateID.MatchString(value) || b.NextGrantID != "" && strings.Contains(value, b.NextGrantID) {
+		return false
+	}
+	for _, g := range b.Grants {
+		if g.ID != "" && strings.Contains(value, g.ID) {
+			return false
+		}
+	}
+	return true
+}
+func (b *claudeResetBlock) publicValues(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if b.publicValue(v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func projectClaudeResetCredits(b *claudeResetBlock, now time.Time) *ClaudeResetCredits {
 	r := &ClaudeResetCredits{Credits: []ClaudeResetCredit{}, FetchedAt: now.UTC()}
 	if b == nil {
@@ -208,11 +233,15 @@ func projectClaudeResetCredits(b *claudeResetBlock, now time.Time) *ClaudeResetC
 		usable := claudeResetGrantRedeemable(b, g, now)
 		used := map[string]float64{}
 		for k, v := range g.PercentUsed {
-			if v >= 0 && v <= 100 {
+			if v >= 0 && v <= 100 && b.publicValue(k) {
 				used[k] = v
 			}
 		}
-		r.Credits = append(r.Credits, ClaudeResetCredit{Label: g.Label, ResetsLeft: g.ResetsLeft, StartsAt: g.StartsAt, ExpiresAt: g.EndsAt, Clears: g.Clears, PercentUsed: used, Blocking: g.Blocking, UseRequiresLimit: requires, Redeemable: usable})
+		label := g.Label
+		if !b.publicValue(label) {
+			label = ""
+		}
+		r.Credits = append(r.Credits, ClaudeResetCredit{Label: label, ResetsLeft: g.ResetsLeft, StartsAt: g.StartsAt, ExpiresAt: g.EndsAt, Clears: b.publicValues(g.Clears), PercentUsed: used, Blocking: b.publicValues(g.Blocking), UseRequiresLimit: requires, Redeemable: usable})
 		if usable {
 			r.AvailableCount += g.ResetsLeft
 		}

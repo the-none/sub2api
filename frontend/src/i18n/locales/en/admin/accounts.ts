@@ -1103,6 +1103,7 @@ export default {
 	      sevenDayOverage: '7d overage'
 	    },
 	    outcome: {
+	      reserved: 'An active reservation blocks manual redemption for this organization.',
 	      reset: 'Reset applied; cleared: {windows}',
 	      alreadyUsed: 'This reset was already used; refreshing to confirm',
 	      cooldown: 'Resets are cooling down; try again later',
@@ -1842,6 +1843,33 @@ export default {
         shadowHint: 'Send invitations from the parent account.',
         cacheFailed: 'Live capacity was fetched, but the cache could not be saved. Query again.',
         refreshFailed: 'The invitation was sent, but remaining capacity could not be refreshed. Query again.'
+      },
+      claudeResetReservation: {
+        title: 'Reserve a Claude reset',
+        description: 'Reserve one use of the grant Claude will redeem next. Checks start 20 minutes before expiry by default and redemption stops 90 seconds before expiry.',
+        coordination: 'Manual redemption is paused for this organization while a reservation is active.',
+        usageHint: 'A limit must be reached when the grant requires it. Otherwise a supported window must be above 20% usage.',
+        leadMinutes: 'Minutes before expiry (20–1440, in steps of 20)',
+        cooldownHint: 'Waiting for the redemption cooldown to end.',
+        expires: 'Credit expires at {time}',
+        executes: 'Checks start at {time}',
+        schedule: 'Reserve one reset',
+        cancel: 'Cancel reservation',
+        unknownHint: 'The redemption outcome is uncertain. Further claims are protected by the organization fence.',
+        recoveryHint: 'Redemption confirmed. Refreshing local usage and scheduling state.',
+        localRecoveryUnconfirmed: 'Credit redeemed; local recovery unverified.',
+        states: {
+          pending: 'Reset scheduled',
+          resetting: 'Confirming redemption',
+          unknown: 'Redemption needs verification',
+          consumed: 'Redeemed, recovering',
+          completed: 'Reservation completed',
+          cancelled: 'Reservation cancelled',
+          expired: 'Reservation expired',
+          unavailable: 'Target reset unavailable',
+          invalidated: 'Reservation invalidated',
+          unconfirmed: 'Unconfirmed'
+        }
       },
       resetReservation: {
         title: 'Use reset before expiry',

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -210,4 +211,14 @@ func (s *ClaudeUsageServiceSuite) TestFetchUsage_InvalidProxyReturnsError() {
 
 func TestClaudeUsageServiceSuite(t *testing.T) {
 	suite.Run(t, new(ClaudeUsageServiceSuite))
+}
+
+func TestClaudeResetRecoveryRequiresNumericUsage(t *testing.T) {
+	for _, body := range []string{`{}`, `{"five_hour":{}}`, `{"five_hour":{"utilization":null}}`, `{"five_hour":{"utilization":0},"seven_day":{"resets_at":"future"}}`, `{"five_hour":{"utilization":0},"seven_day":{"utilization":100}}`} {
+		_, err := decodeClaudeResetUsage(strings.NewReader(body))
+		require.Error(t, err)
+	}
+	resp, err := decodeClaudeResetUsage(strings.NewReader(`{"five_hour":{"utilization":0},"seven_day":null}`))
+	require.NoError(t, err)
+	require.Zero(t, resp.FiveHour.Utilization)
 }

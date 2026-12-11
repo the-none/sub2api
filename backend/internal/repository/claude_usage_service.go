@@ -94,15 +94,55 @@ func (s *claudeUsageService) FetchUsageWithOptions(ctx context.Context, opts *se
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
+		if opts.VerifyWindows {
+			return nil, fmt.Errorf("reset usage query returned HTTP %d", resp.StatusCode)
+		}
 		body, _ := io.ReadAll(resp.Body)
 		msg := fmt.Sprintf("API returned status %d: %s", resp.StatusCode, string(body))
 		return nil, infraerrors.New(http.StatusInternalServerError, "UPSTREAM_ERROR", msg)
 	}
 
+	if opts.VerifyWindows {
+		return decodeClaudeResetUsage(resp.Body)
+	}
 	var usageResp service.ClaudeUsageResponse
 	if err := json.NewDecoder(resp.Body).Decode(&usageResp); err != nil {
 		return nil, fmt.Errorf("decode response failed: %w", err)
 	}
 
 	return &usageResp, nil
+}
+
+// A display snapshot may omit windows. For reset recovery an absent or null
+// utilization must never be interpreted as an authoritative zero.
+func decodeClaudeResetUsage(body io.Reader) (*service.ClaudeUsageResponse, error) {
+	const limit = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil || len(data) > limit {
+		return nil, fmt.Errorf("invalid reset usage response")
+	}
+	type window struct {
+		Utilization *float64 `json:"utilization"`
+	}
+	var windows struct {
+		FiveHour *window `json:"five_hour"`
+		SevenDay *window `json:"seven_day"`
+		Fable    *window `json:"seven_day_overage_included"`
+	}
+	if err = json.Unmarshal(data, &windows); err != nil || windows.FiveHour == nil {
+		return nil, fmt.Errorf("missing reset usage evidence")
+	}
+	for _, w := range []*window{windows.FiveHour, windows.SevenDay, windows.Fable} {
+		if w != nil && (w.Utilization == nil || *w.Utilization < 0 || *w.Utilization > 100) {
+			return nil, fmt.Errorf("invalid reset window utilization")
+		}
+	}
+	var usage service.ClaudeUsageResponse
+	if err = json.Unmarshal(data, &usage); err != nil {
+		return nil, fmt.Errorf("invalid reset usage windows")
+	}
+	if windows.SevenDay != nil && *windows.SevenDay.Utilization >= 100 && usage.SevenDay.ResetsAt == "" {
+		return nil, fmt.Errorf("missing exhausted weekly window reset time")
+	}
+	return &usage, nil
 }

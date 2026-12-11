@@ -79,7 +79,7 @@ func newRedeemService(t *testing.T, f *redeemFake) (*ClaudeResetCreditService, *
 	cfg.FailedRetryBackoff = 0
 	locks := &redeemLeaseStub{}
 	s := &ClaudeResetCreditService{accounts: redeemAccountsStub{}, tokens: resetTokenStub{}, now: time.Now}
-	s.ConfigureRedemption(NewIdempotencyCoordinator(repo, cfg), locks)
+	s.ConfigureRedemption(NewIdempotencyCoordinator(repo, cfg), locks, &claudeReservationMemory{})
 	if f.status == "" {
 		f.status = redeemableStatus
 	}
