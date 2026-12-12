@@ -519,3 +519,43 @@ func TestOpenAIPassthroughCompactFallbackSecondStreamFailureUsesStandardErrorPat
 	require.Equal(t, proxy.URL(), upstream.lastProxyURL)
 	requireCompactEventsAttributedTo(t, events, proxy)
 }
+
+// The send loop enforces the GPT-6.3 persistent ceiling against the first
+// model only, so a compact fallback that switches to GPT-6.3 must re-apply it.
+func TestPrepareOpenAICompactFallbackRetryAppliesGPT63PersistentCeiling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"gpt-6.2-astra","reasoning":{"effort":"disabled"},"input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)
+	errorBody := []byte(`{"error":{"code":"context_length_exceeded","message":"context window exceeded"}}`)
+	newSvc := func() *OpenAIGatewayService {
+		return &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra"}}}
+	}
+	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{}}
+	prepare := func(ctx context.Context) ([]byte, string, bool) {
+		c := newOpenAICompactFallbackTestContext(t, "/v1/responses")
+		c.Request = c.Request.WithContext(ctx)
+		return newSvc().prepareOpenAICompactFallbackRetry(
+			c, account, "gpt-6.2-astra", body, http.StatusBadRequest, "context window exceeded", errorBody, false,
+		)
+	}
+
+	t.Run("downgrade caps the fallback effort", func(t *testing.T) {
+		retryBody, fallbackModel, retry := prepare(WithOpenAIReasoningEffortPolicy(context.Background(), "high", nil, ReasoningEffortOverLimitDowngrade))
+		require.True(t, retry)
+		require.Equal(t, "gpt-6.3-astra", fallbackModel)
+		require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(retryBody, "model").String())
+		require.Equal(t, "high", gjson.GetBytes(retryBody, "reasoning.effort").String())
+	})
+
+	t.Run("deny skips the retry", func(t *testing.T) {
+		retryBody, fallbackModel, retry := prepare(WithOpenAIReasoningEffortPolicy(context.Background(), "high", nil, ReasoningEffortOverLimitDeny))
+		require.False(t, retry)
+		require.Empty(t, fallbackModel)
+		require.Equal(t, body, retryBody)
+	})
+
+	t.Run("no ceiling keeps persistent", func(t *testing.T) {
+		retryBody, _, retry := prepare(context.Background())
+		require.True(t, retry)
+		require.Equal(t, "disabled", gjson.GetBytes(retryBody, "reasoning.effort").String())
+	})
+}

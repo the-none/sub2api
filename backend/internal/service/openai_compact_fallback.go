@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -263,6 +264,17 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	}
 	retryBody := ReplaceModelInBody(currentBody, fallbackModel)
 	retryBody, err := normalizeGPT63ResponsesRequest(retryBody, fallbackModel)
+	if err != nil {
+		return currentBody, "", false
+	}
+	// The send loop's GPT-6.3 persistent ceiling ran for the first model only.
+	// Re-apply it for the fallback model; on denial, skip the retry so the
+	// original upstream error surfaces instead of an effort the group forbids.
+	var policyCtx context.Context
+	if c != nil && c.Request != nil {
+		policyCtx = c.Request.Context()
+	}
+	retryBody, _, err = enforceOpenAIGPT63PersistentCeilingFromContext(policyCtx, account, fallbackModel, retryBody)
 	if err != nil {
 		return currentBody, "", false
 	}
