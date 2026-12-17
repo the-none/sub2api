@@ -300,8 +300,12 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	upstreamBody []byte,
 	alreadyRetried bool,
 ) ([]byte, string, bool) {
+	policyCtx := context.Background()
+	if c != nil && c.Request != nil {
+		policyCtx = c.Request.Context()
+	}
 	return s.prepareOpenAICompactFallbackRetryWithTier(
-		nil,
+		policyCtx,
 		c,
 		account,
 		requestedModel,

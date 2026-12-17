@@ -1360,7 +1360,7 @@ func TestOpenAIFastPolicy_CodexToolLoop(t *testing.T) {
 			})
 			defer server.Close()
 			client := dialPassthroughLifecycleClientWithPayload(t, server, `{"type":"response.create","model":"gpt-5.5","input":[{"role":"user","content":"hello"}]}`)
-			defer client.CloseNow()
+			defer func() { _ = client.CloseNow() }()
 			for i, response := range []string{first, second} {
 				if i == 1 {
 					require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","previous_response_id":"resp_first","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)))
