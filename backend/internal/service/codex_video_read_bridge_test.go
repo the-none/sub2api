@@ -2520,3 +2520,70 @@ func TestCodexVideoReadBridgeExplicitNilAndAdminCacheInvalidation(t *testing.T) 
 		require.True(t, gwSvc.IsCodexVideoReadBridgeEnabledForAPIKey(ctx, apiKey), "invalidation must immediately expose account opt-in")
 	})
 }
+
+func TestPrepareOpenAIVideoTurnPayload_FastPolicyTierPresence(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := newOpenAIGatewayServiceWithSettings(t, &OpenAIFastPolicySettings{
+		Rules: []OpenAIFastPolicyRule{
+			{ServiceTier: OpenAIFastTierMissing, Action: OpenAIFastPolicyActionForcePriority, Scope: BetaPolicyScopeAll},
+			{ServiceTier: OpenAIFastTierPriority, Action: BetaPolicyActionBlock, Scope: BetaPolicyScopeAll, ErrorMessage: "explicit priority blocked"},
+		},
+	})
+	account := newOAuthVideoAccount(1, nil)
+
+	t.Run("missing service_tier injects priority without self-blocking", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		body := []byte(`{"model":"gpt-5.4","input":[{"role":"user","content":"hi"}]}`)
+		prepared, _, tier, _, err := svc.prepareOpenAIVideoTurnPayload(context.Background(), c, account, body, "gpt-5.4", "gpt-5.4", "gpt-5.4", false)
+		require.NoError(t, err)
+		require.Equal(t, OpenAIFastTierPriority, gjson.GetBytes(prepared, "service_tier").String())
+		require.NotNil(t, tier)
+		require.Equal(t, OpenAIFastTierPriority, *tier)
+	})
+
+	t.Run("explicit null remains null", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		body := []byte(`{"model":"gpt-5.4","service_tier":null,"input":[{"role":"user","content":"hi"}]}`)
+		prepared, _, tier, _, err := svc.prepareOpenAIVideoTurnPayload(context.Background(), c, account, body, "gpt-5.4", "gpt-5.4", "gpt-5.4", false)
+		require.NoError(t, err)
+		res := gjson.GetBytes(prepared, "service_tier")
+		require.True(t, res.Exists())
+		require.Equal(t, "null", res.Raw)
+		require.Nil(t, tier)
+	})
+
+	t.Run("explicit empty string remains empty", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		body := []byte(`{"model":"gpt-5.4","service_tier":"","input":[{"role":"user","content":"hi"}]}`)
+		prepared, _, tier, _, err := svc.prepareOpenAIVideoTurnPayload(context.Background(), c, account, body, "gpt-5.4", "gpt-5.4", "gpt-5.4", false)
+		require.NoError(t, err)
+		res := gjson.GetBytes(prepared, "service_tier")
+		require.True(t, res.Exists())
+		require.Equal(t, "", res.String())
+		require.Nil(t, tier)
+	})
+
+	t.Run("explicit flex passes through unchanged", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		body := []byte(`{"model":"gpt-5.4","service_tier":"flex","input":[{"role":"user","content":"hi"}]}`)
+		prepared, _, tier, _, err := svc.prepareOpenAIVideoTurnPayload(context.Background(), c, account, body, "gpt-5.4", "gpt-5.4", "gpt-5.4", false)
+		require.NoError(t, err)
+		require.Equal(t, "flex", gjson.GetBytes(prepared, "service_tier").String())
+		require.NotNil(t, tier)
+		require.Equal(t, "flex", *tier)
+	})
+
+	t.Run("explicit fast normalizes and triggers block rule", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		body := []byte(`{"model":"gpt-5.4","service_tier":"fast","input":[{"role":"user","content":"hi"}]}`)
+		_, _, _, _, err := svc.prepareOpenAIVideoTurnPayload(context.Background(), c, account, body, "gpt-5.4", "gpt-5.4", "gpt-5.4", false)
+		var blocked *OpenAIFastBlockedError
+		require.ErrorAs(t, err, &blocked)
+		require.Equal(t, "explicit priority blocked", blocked.Message)
+	})
+}

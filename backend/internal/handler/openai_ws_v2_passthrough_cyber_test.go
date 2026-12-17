@@ -23,6 +23,7 @@ type openAIWSPassthroughHandlerHarness struct {
 	clientConn     *coderws.Conn
 	handlerDone    <-chan struct{}
 	moderationRepo *contentModerationHandlerTestRepo
+	usageRepo      *openAIWSUsageHandlerUsageLogRepoStub
 	gatewayCache   service.GatewayCache
 	apiKey         *service.APIKey
 }
@@ -127,6 +128,7 @@ func newOpenAIWSPassthroughHandlerHarness(t *testing.T, upstreamURL string, sett
 		clientConn:     clientConn,
 		handlerDone:    handlerDone,
 		moderationRepo: moderationRepo,
+		usageRepo:      usageRepo,
 		gatewayCache:   gatewayCache,
 		apiKey:         apiKey,
 	}
@@ -323,5 +325,63 @@ func TestOpenAIResponsesWebSocketV2PassthroughNonCyberTurnAllowsFollowup(t *test
 		require.JSONEq(t, secondPayload, string(second))
 	default:
 		t.Fatal("non-cyber follow-up did not reach upstream")
+	}
+}
+
+func TestOpenAIResponsesWebSocketV2PassthroughCyberCompactionRecordsNativeV2(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	upstreamDone := make(chan struct{})
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(upstreamDone)
+		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
+		require.NoError(t, err)
+		defer func() { _ = conn.CloseNow() }()
+
+		readCtx, cancelRead := context.WithTimeout(r.Context(), 3*time.Second)
+		_, _, err = conn.Read(readCtx)
+		cancelRead()
+		require.NoError(t, err)
+
+		failed := []byte(`{"type":"response.failed","response":{"id":"resp_cyber_compact","model":"gpt-5.1","error":{"code":"cyber_policy","message":"blocked by upstream policy"},"usage":{"input_tokens":11,"output_tokens":3}}}`)
+		writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
+		err = conn.Write(writeCtx, coderws.MessageText, failed)
+		cancelWrite()
+		require.NoError(t, err)
+	}))
+	defer upstreamServer.Close()
+	harness := newOpenAIWSPassthroughHandlerHarness(t, upstreamServer.URL)
+
+	requestPayload := `{"type":"response.create","model":"gpt-5.1","prompt_cache_key":"cyber-compact-session-1","input":[{"type":"message","role":"user","content":"test"},{"type":"compaction_trigger"}]}`
+	writeCtx, cancelWrite := context.WithTimeout(context.Background(), 3*time.Second)
+	err := harness.clientConn.Write(writeCtx, coderws.MessageText, []byte(requestPayload))
+	cancelWrite()
+	require.NoError(t, err)
+
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+	_, event, err := harness.clientConn.Read(readCtx)
+	cancelRead()
+	require.NoError(t, err)
+	require.Equal(t, "response.failed", gjson.GetBytes(event, "type").String())
+
+	var recorded *service.UsageLog
+	select {
+	case recorded = <-harness.usageRepo.created:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected cyber-policy usage log to be recorded")
+	}
+	require.NotNil(t, recorded)
+	require.True(t, recorded.NativeCompactionV2)
+
+	require.NoError(t, harness.clientConn.Close(coderws.StatusNormalClosure, "done"))
+	select {
+	case <-harness.handlerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("websocket handler did not exit")
+	}
+	select {
+	case <-upstreamDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream websocket did not exit")
 	}
 }

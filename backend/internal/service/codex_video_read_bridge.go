@@ -843,10 +843,8 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 			return nil, readErr
 		}
 
-		if account.UsesOpenAICodexProtocol() && !account.IsShadow() {
-			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-				s.updateCodexUsageSnapshot(turnReqCtx, account.ID, snapshot)
-			}
+		if account.UsesOpenAICodexProtocol() {
+			s.updateCodexUsageSnapshotFromHeadersForAccount(turnReqCtx, account, resp.Header)
 		}
 
 		if workingLease != nil && len(rawRespBody) > 0 {
@@ -990,6 +988,7 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 	upstreamModel string,
 	isCodexCLI bool,
 ) ([]byte, string, *string, *string, error) {
+	serviceTierOriginallyPresent := gjson.GetBytes(turnBody, "service_tier").Exists()
 	working := turnBody
 	if upstreamModel != "" && strings.TrimSpace(gjson.GetBytes(working, "model").String()) != upstreamModel {
 		patched, err := sjson.SetBytes(working, "model", upstreamModel)
@@ -1079,34 +1078,6 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 	}
 	delete(decoded, "previous_response_id")
 
-	rawTier, _ := decoded["service_tier"].(string)
-	rawTier = strings.TrimSpace(rawTier)
-	if forcedTier := openAIGroupForcedServiceTier(ctx, account, finalModel); forcedTier != "" {
-		rawTier = forcedTier
-		decoded["service_tier"] = forcedTier
-	}
-	if rawTier != "" {
-		if normTier := normalizedOpenAIServiceTierValue(rawTier); normTier != "" {
-			action, errMsg := s.evaluateOpenAIFastPolicy(ctx, account, finalModel, normTier)
-			switch action {
-			case BetaPolicyActionBlock:
-				msg := errMsg
-				if msg == "" {
-					msg = fmt.Sprintf("openai service_tier=%s is not allowed for model %s", normTier, finalModel)
-				}
-				return nil, "", nil, nil, &OpenAIFastBlockedError{Message: msg}
-			case BetaPolicyActionFilter:
-				delete(decoded, "service_tier")
-			case OpenAIFastPolicyActionForcePriority:
-				decoded["service_tier"] = OpenAIFastTierPriority
-			default:
-				decoded["service_tier"] = normTier
-			}
-		}
-	} else if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, finalModel) {
-		decoded["service_tier"] = OpenAIFastTierPriority
-	}
-
 	if input, ok := decoded["input"].([]any); ok {
 		_ = sanitizeOpenAIResponsesOrphanToolOutputs(decoded, input, false)
 	}
@@ -1114,6 +1085,10 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 	preparedBody, err := marshalOpenAIUpstreamJSON(decoded)
 	if err != nil {
 		return nil, "", nil, nil, fmt.Errorf("serialize video turn payload: %w", err)
+	}
+	preparedBody, err = s.applyOpenAIFastPolicyToNormalizedBody(ctx, account, finalModel, preparedBody, serviceTierOriginallyPresent)
+	if err != nil {
+		return nil, "", nil, nil, err
 	}
 	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, finalModel, preparedBody); policyErr != nil {
 		return nil, "", nil, nil, policyErr

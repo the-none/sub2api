@@ -559,3 +559,155 @@ func TestPrepareOpenAICompactFallbackRetryAppliesGPT63PersistentCeiling(t *testi
 		require.Equal(t, "disabled", gjson.GetBytes(retryBody, "reasoning.effort").String())
 	})
 }
+
+func TestOpenAICompactFallback_ReevaluatesFastPolicyAndRefreshesEffort(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	newTestContext := func(body []byte, ceiling string) (*gin.Context, *httptest.ResponseRecorder, context.Context) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		ctx := context.Background()
+		if ceiling != "" {
+			ctx = WithOpenAIReasoningEffortPolicy(ctx, ceiling, nil, ReasoningEffortOverLimitDowngrade)
+			c.Request = c.Request.WithContext(ctx)
+		}
+		MarkOpenAINativeCompactionV2(c)
+		return c, rec, ctx
+	}
+
+	newAccount := func() *Account {
+		return &Account{
+			ID: 1, Name: "openai-oauth", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
+			Credentials: map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-account"},
+			Status:      StatusActive, Schedulable: true,
+		}
+	}
+
+	t.Run("forward skips fallback retry when fallback model blocks priority", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-6.2-astra","service_tier":"priority","stream":false,"instructions":"compact","input":[{"type":"message","role":"user","content":"hi"},{"type":"compaction_trigger"}]}`)
+		c, rec, ctx := newTestContext(body, "")
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{
+			{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"context_length_exceeded","message":"context window exceeded"}}`)),
+			},
+		}}
+		svc := newOpenAIGatewayServiceWithSettings(t, &OpenAIFastPolicySettings{
+			Rules: []OpenAIFastPolicyRule{
+				{ServiceTier: OpenAIFastTierPriority, Action: BetaPolicyActionBlock, Scope: BetaPolicyScopeAll, ModelWhitelist: []string{"gpt-6.3-astra"}, ErrorMessage: "gpt-6.3 priority blocked"},
+			},
+		})
+		svc.cfg = &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra"}}
+		svc.httpUpstream = upstream
+
+		res, err := svc.Forward(ctx, c, newAccount(), body)
+		require.Error(t, err)
+		require.Nil(t, res)
+		require.Len(t, upstream.bodies, 1)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Contains(t, rec.Body.String(), "context window exceeded")
+	})
+
+	t.Run("passthrough skips fallback retry when fallback model blocks priority", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-6.2-astra","service_tier":"priority","stream":false,"input":[{"type":"compaction_trigger"}]}`)
+		c, rec, ctx := newTestContext(body, "")
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{
+			{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"context_length_exceeded","message":"context window exceeded"}}`)),
+			},
+		}}
+		svc := newOpenAIGatewayServiceWithSettings(t, &OpenAIFastPolicySettings{
+			Rules: []OpenAIFastPolicyRule{
+				{ServiceTier: OpenAIFastTierPriority, Action: BetaPolicyActionBlock, Scope: BetaPolicyScopeAll, ModelWhitelist: []string{"gpt-6.3-astra"}, ErrorMessage: "gpt-6.3 priority blocked"},
+			},
+		})
+		svc.cfg = &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra"}}
+		svc.httpUpstream = upstream
+
+		res, err := svc.forwardOpenAIPassthrough(ctx, c, newAccount(), body, body, "gpt-6.2-astra", false, nil, false, time.Now())
+		require.Error(t, err)
+		require.Nil(t, res)
+		require.Len(t, upstream.bodies, 1)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Contains(t, rec.Body.String(), "context window exceeded")
+	})
+
+	t.Run("missing service_tier injected for initial model is not re-evaluated as explicit priority on fallback", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-6.2-astra","stream":true,"instructions":"compact","input":[{"type":"message","role":"user","content":"hi"},{"type":"compaction_trigger"}]}`)
+		c, _, ctx := newTestContext(body, "")
+		failed := "event: response.failed\n" +
+			`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"context window exceeded"}}}` + "\n\n"
+		completed := "event: response.completed\n" +
+			`data: {"type":"response.completed","response":{"id":"resp_ok","status":"completed","model":"gpt-5.4","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n"
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{
+			{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(failed))},
+			{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(completed))},
+		}}
+		svc := newOpenAIGatewayServiceWithSettings(t, &OpenAIFastPolicySettings{
+			Rules: []OpenAIFastPolicyRule{
+				{ServiceTier: OpenAIFastTierMissing, Action: OpenAIFastPolicyActionForcePriority, Scope: BetaPolicyScopeAll, ModelWhitelist: []string{"gpt-6.2-astra"}},
+				{ServiceTier: OpenAIFastTierPriority, Action: BetaPolicyActionBlock, Scope: BetaPolicyScopeAll, ModelWhitelist: []string{"gpt-5.4"}},
+			},
+		})
+		svc.cfg = &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-5.4"}}
+		svc.httpUpstream = upstream
+
+		res, err := svc.Forward(ctx, c, newAccount(), body)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Len(t, upstream.bodies, 2)
+		require.Equal(t, OpenAIFastTierPriority, gjson.GetBytes(upstream.bodies[0], "service_tier").String())
+		require.False(t, gjson.GetBytes(upstream.bodies[1], "service_tier").Exists())
+		require.Nil(t, res.ServiceTier)
+	})
+
+	t.Run("forward and passthrough refresh ReasoningEffort after compact fallback ceiling downgrade", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-6.2-astra","reasoning":{"effort":"disabled"},"stream":true,"instructions":"compact","input":[{"type":"message","role":"user","content":"hi"},{"type":"compaction_trigger"}]}`)
+		failed := "event: response.failed\n" +
+			`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"context window exceeded"}}}` + "\n\n"
+		completed := "event: response.completed\n" +
+			`data: {"type":"response.completed","response":{"id":"resp_ok","status":"completed","model":"gpt-6.3-astra","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n"
+
+		// Forward path
+		cFwd, _, ctxFwd := newTestContext(body, "high")
+		upFwd := &httpUpstreamRecorder{responses: []*http.Response{
+			{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(failed))},
+			{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(completed))},
+		}}
+		svcFwd := &OpenAIGatewayService{
+			cfg:          &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra"}},
+			httpUpstream: upFwd,
+		}
+		resFwd, err := svcFwd.Forward(ctxFwd, cFwd, newAccount(), body)
+		require.NoError(t, err)
+		require.NotNil(t, resFwd)
+		require.Len(t, upFwd.bodies, 2)
+		require.Equal(t, "high", gjson.GetBytes(upFwd.bodies[1], "reasoning.effort").String())
+		require.NotNil(t, resFwd.ReasoningEffort)
+		require.Equal(t, "high", *resFwd.ReasoningEffort)
+
+		// Passthrough path
+		cPass, _, ctxPass := newTestContext(body, "high")
+		upPass := &httpUpstreamRecorder{responses: []*http.Response{
+			{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(failed))},
+			{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(completed))},
+		}}
+		svcPass := &OpenAIGatewayService{
+			cfg:          &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra"}},
+			httpUpstream: upPass,
+		}
+		initialEffort := "disabled"
+		resPass, err := svcPass.forwardOpenAIPassthrough(ctxPass, cPass, newAccount(), body, body, "gpt-6.2-astra", false, &initialEffort, true, time.Now())
+		require.NoError(t, err)
+		require.NotNil(t, resPass)
+		require.Len(t, upPass.bodies, 2)
+		require.Equal(t, "high", gjson.GetBytes(upPass.bodies[1], "reasoning.effort").String())
+		require.NotNil(t, resPass.ReasoningEffort)
+		require.Equal(t, "high", *resPass.ReasoningEffort)
+	})
+}

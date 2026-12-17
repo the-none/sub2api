@@ -12,7 +12,34 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
+
+type openAIServiceTierSnapshot struct {
+	Present bool
+	RawJSON string
+}
+
+func captureOpenAIServiceTierSnapshot(body []byte) openAIServiceTierSnapshot {
+	res := gjson.GetBytes(body, "service_tier")
+	if !res.Exists() {
+		return openAIServiceTierSnapshot{}
+	}
+	return openAIServiceTierSnapshot{
+		Present: true,
+		RawJSON: res.Raw,
+	}
+}
+
+func restoreOpenAIServiceTierSnapshot(body []byte, snap openAIServiceTierSnapshot) ([]byte, error) {
+	if !snap.Present {
+		return sjson.DeleteBytes(body, "service_tier")
+	}
+	if strings.TrimSpace(snap.RawJSON) == "" {
+		return body, nil
+	}
+	return sjson.SetRawBytes(body, "service_tier", []byte(snap.RawJSON))
+}
 
 type openAICompactFallbackSignal struct {
 	payload []byte
@@ -273,6 +300,32 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	upstreamBody []byte,
 	alreadyRetried bool,
 ) ([]byte, string, bool) {
+	return s.prepareOpenAICompactFallbackRetryWithTier(
+		nil,
+		c,
+		account,
+		requestedModel,
+		currentBody,
+		statusCode,
+		upstreamMsg,
+		upstreamBody,
+		alreadyRetried,
+		nil,
+	)
+}
+
+func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetryWithTier(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	requestedModel string,
+	currentBody []byte,
+	statusCode int,
+	upstreamMsg string,
+	upstreamBody []byte,
+	alreadyRetried bool,
+	origTier *openAIServiceTierSnapshot,
+) ([]byte, string, bool) {
 	if alreadyRetried || !isExplicitOpenAICompactRequest(c, currentBody) ||
 		!isOpenAICompactModelFailure(statusCode, upstreamMsg, upstreamBody) {
 		return currentBody, "", false
@@ -287,12 +340,24 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	if err != nil {
 		return currentBody, "", false
 	}
-	// The send loop's GPT-6.3 persistent ceiling ran for the first model only.
-	// Re-apply it for the fallback model; on denial, skip the retry so the
-	// original upstream error surfaces instead of an effort the group forbids.
-	var policyCtx context.Context
-	if c != nil && c.Request != nil {
+	// The send loop evaluates both the GPT-6.3 persistent ceiling and fast
+	// policy against the initial model only. Re-apply both for the fallback
+	// model; on denial, skip the retry so the original upstream error surfaces.
+	policyCtx := ctx
+	if policyCtx == nil && c != nil && c.Request != nil {
 		policyCtx = c.Request.Context()
+	}
+	if origTier != nil {
+		retryBody, err = restoreOpenAIServiceTierSnapshot(retryBody, *origTier)
+		if err != nil {
+			return currentBody, "", false
+		}
+		retryBody, err = s.applyOpenAIFastPolicyToNormalizedBody(policyCtx, account, fallbackModel, retryBody, origTier.Present)
+	} else {
+		retryBody, err = s.applyOpenAIFastPolicyToBody(policyCtx, account, fallbackModel, retryBody)
+	}
+	if err != nil {
+		return currentBody, "", false
 	}
 	retryBody, _, err = enforceOpenAIGPT63PersistentCeilingFromContext(policyCtx, account, fallbackModel, retryBody)
 	if err != nil {
@@ -305,6 +370,7 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 }
 
 func (s *OpenAIGatewayService) applyOpenAIPassthroughCompactFallbackFromSignal(
+	ctx context.Context,
 	c *gin.Context,
 	account *Account,
 	requestedModel string,
@@ -312,13 +378,14 @@ func (s *OpenAIGatewayService) applyOpenAIPassthroughCompactFallbackFromSignal(
 	err error,
 	alreadyRetried bool,
 	resp *http.Response,
+	origTier *openAIServiceTierSnapshot,
 ) ([]byte, string, bool) {
 	signal, ok := asOpenAICompactFallbackSignal(err)
 	if !ok {
 		return body, "", false
 	}
-	retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
-		c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, alreadyRetried,
+	retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetryWithTier(
+		ctx, c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, alreadyRetried, origTier,
 	)
 	if !retry {
 		return body, "", false
