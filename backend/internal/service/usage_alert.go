@@ -569,6 +569,17 @@ func dialUsageAlertResolvedIPs(ctx context.Context, network, addr string, dialFn
 	return nil, errors.New("no resolved addresses available")
 }
 
+func usageAlertProxySetupTimeoutErr(ctx context.Context, err error, hasDeadline bool) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	var netErr net.Error
+	if hasDeadline && errors.As(err, &netErr) && netErr.Timeout() {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func dialUsageAlertHTTPProxyTunnel(
 	ctx context.Context,
 	baseDialer *net.Dialer,
@@ -630,8 +641,8 @@ func dialUsageAlertHTTPProxyTunnel(
 			if hsErr := tlsConn.HandshakeContext(ctx); hsErr != nil {
 				stopCancel()
 				_ = rawConn.Close()
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return nil, ctxErr
+				if timeoutErr := usageAlertProxySetupTimeoutErr(ctx, hsErr, hasDeadline); timeoutErr != nil {
+					return nil, timeoutErr
 				}
 				// Proxy TLS failure is on the proxy hop, independent of target IPs.
 				return nil, hsErr
@@ -653,8 +664,8 @@ func dialUsageAlertHTTPProxyTunnel(
 		if writeErr := connectReq.Write(conn); writeErr != nil {
 			stopCancel()
 			_ = conn.Close()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+			if timeoutErr := usageAlertProxySetupTimeoutErr(ctx, writeErr, hasDeadline); timeoutErr != nil {
+				return nil, timeoutErr
 			}
 			lastErr = writeErr
 			continue
@@ -664,15 +675,15 @@ func dialUsageAlertHTTPProxyTunnel(
 		resp, readErr := http.ReadResponse(br, connectReq)
 		if !stopCancel() {
 			_ = conn.Close()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+			if timeoutErr := usageAlertProxySetupTimeoutErr(ctx, readErr, hasDeadline); timeoutErr != nil {
+				return nil, timeoutErr
 			}
 			return nil, net.ErrClosed
 		}
 		if readErr != nil {
 			_ = conn.Close()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+			if timeoutErr := usageAlertProxySetupTimeoutErr(ctx, readErr, hasDeadline); timeoutErr != nil {
+				return nil, timeoutErr
 			}
 			if lr.N <= 0 {
 				readErr = errors.New("proxy CONNECT response header too large")
