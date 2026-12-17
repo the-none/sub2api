@@ -1319,3 +1319,94 @@ func TestWSResponseCreate_GroupForceUltrafast(t *testing.T) {
 		require.NotNil(t, blocked)
 	})
 }
+
+// A tool result continues the current Codex loop without a new user message.
+// It still starts a new response and must receive the same per-user policy.
+func TestOpenAIFastPolicy_CodexToolLoop(t *testing.T) {
+	for _, mode := range []string{OpenAIWSIngressModeCtxPool, OpenAIWSIngressModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := passthroughLifecycleConfig()
+			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+			cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
+			upstream := newStagedPassthroughConn()
+			svc := newPassthroughLifecycleService(cfg, upstream)
+			account := passthroughLifecycleAccount()
+			account.Type = AccountTypeOAuth
+			account.Credentials = map[string]any{"access_token": "test-token"}
+			account.Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": mode}
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), ctxkey.UserID, int64(42)), 5*time.Second)
+			defer cancel()
+			svc.settingService = newOpenAIGatewayServiceWithSettings(t, &OpenAIFastPolicySettings{
+				Rules: []OpenAIFastPolicyRule{
+					{ServiceTier: OpenAIFastTierPriority, Action: BetaPolicyActionBlock, Scope: BetaPolicyScopeOAuth, UserIDs: []int64{42}, ErrorMessage: "explicit fast blocked"},
+					{ServiceTier: OpenAIFastTierMissing, Action: OpenAIFastPolicyActionForcePriority, Scope: BetaPolicyScopeOAuth, UserIDs: []int64{42}},
+				},
+			}).settingService
+			first := `{"type":"response.completed","response":{"id":"resp_first","model":"gpt-5.5","output":[{"type":"function_call","name":"lookup","arguments":"{}","call_id":"call_1"}],"usage":{"input_tokens":1,"output_tokens":1}}}`
+			second := `{"type":"response.completed","response":{"id":"resp_second","model":"gpt-5.5","service_tier":"default","output":[{"type":"function_call","name":"lookup","arguments":"{}","call_id":"call_2"}],"usage":{"input_tokens":1,"output_tokens":1}}}`
+			capture := &openAIWSCaptureConn{events: [][]byte{[]byte(first), []byte(second)}}
+			if mode == OpenAIWSIngressModeCtxPool {
+				pool := svc.getOpenAIWSConnPool()
+				defer pool.Close()
+				pool.setClientDialerForTest(&openAIWSCaptureDialer{conn: capture})
+			}
+			results := make(chan *OpenAIForwardResult, 3)
+			server, serverErr := startPassthroughLifecycleServerWithHooks(t, ctx, svc, account, func(c *gin.Context) *OpenAIWSIngressHooks {
+				c.Request.Header.Set("User-Agent", "codex_cli_rs/0.1.0")
+				return &OpenAIWSIngressHooks{AfterTurn: func(_ int, result *OpenAIForwardResult, _ error) {
+					results <- result
+				}}
+			})
+			defer server.Close()
+			client := dialPassthroughLifecycleClientWithPayload(t, server, `{"type":"response.create","model":"gpt-5.5","input":[{"role":"user","content":"hello"}]}`)
+			defer client.CloseNow()
+			for i, response := range []string{first, second} {
+				if i == 1 {
+					require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","previous_response_id":"resp_first","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)))
+				}
+				if mode == OpenAIWSIngressModePassthrough {
+					out := requirePassthroughUpstreamWrite(t, upstream, time.Second)
+					require.Equal(t, "priority", gjson.GetBytes(out, "service_tier").String())
+					upstream.Send(response)
+				}
+				frame, err := readPassthroughLifecycleFrame(t, client, time.Second)
+				require.NoError(t, err)
+				require.Equal(t, "response.completed", gjson.GetBytes(frame, "type").String())
+				select {
+				case result := <-results:
+					require.NotNil(t, result)
+					require.Equal(t, "priority", optionalStringValue(result.ServiceTier))
+					require.Equal(t, "priority", ApplyOpenAIServiceTierBillingResolution(account, result).Billing)
+				case <-ctx.Done():
+					t.Fatal("no usage result")
+				}
+			}
+			require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","previous_response_id":"resp_second","service_tier":"fast","input":[{"type":"function_call_output","call_id":"call_2","output":"ok"}]}`)))
+			frame, err := readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			require.Equal(t, "explicit fast blocked", gjson.GetBytes(frame, "error.message").String())
+			if mode == OpenAIWSIngressModePassthrough {
+				// The relay waits for the client to acknowledge the close frame.
+				_, err = readPassthroughLifecycleFrame(t, client, time.Second)
+				require.Equal(t, coderws.StatusPolicyViolation, coderws.CloseStatus(err))
+			}
+			select {
+			case err := <-serverErr:
+				var closeErr *OpenAIWSClientCloseError
+				require.ErrorAs(t, err, &closeErr)
+				require.Equal(t, coderws.StatusPolicyViolation, closeErr.StatusCode())
+			case <-ctx.Done():
+				t.Fatal("session did not close after block")
+			}
+			if mode == OpenAIWSIngressModeCtxPool {
+				require.Len(t, capture.writes, 2)
+				for _, out := range capture.writes {
+					require.Equal(t, "priority", out["service_tier"])
+				}
+			} else {
+				require.Empty(t, upstream.writes)
+			}
+		})
+	}
+}
