@@ -111,6 +111,8 @@ type OpenAIQuotaUsage struct {
 	Credits               *OpenAICredits               `json:"credits,omitempty"`
 	FetchedAt             int64                        `json:"fetched_at"`
 	autoResetCandidates   []openAIAutoResetCreditCandidate
+	// queryIdentity is the subscription whose credentials produced this sample.
+	queryIdentity string
 }
 
 // OpenAIQuotaResetCredit captures the redeemed credit metadata returned by the
@@ -287,6 +289,7 @@ func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, in
 	}
 
 	payload.FetchedAt = time.Now().Unix()
+	payload.queryIdentity = shortOpenAIAutoResetHash(chatGPTAccountID)
 	if includeResetCreditDetails {
 		details := s.queryResetCreditDetails(callCtx, client, accessToken, chatGPTAccountID, fedRAMP, accountID)
 		if details == nil {
@@ -600,7 +603,6 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		// early-claim authorization) supplies them; otherwise targeted attempts
 		// follow the automatic threshold rules for this attempt's usage sample.
 		if check := openAIResetDispatchCheckFor(ctx, accountID); check != nil || targeted || s.reservations != nil {
-			now := time.Now()
 			account, err := s.accountRepo.GetByID(callCtx, accountID)
 			if err == nil && account == nil {
 				err = ErrAccountNotFound
@@ -608,23 +610,33 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 			if err != nil {
 				return nil, fmt.Errorf("recheck reset authorization: %w", err)
 			}
+			// With reservations enabled the lease must hold this subscription's
+			// identity lock: a lease taken while the account had no identity
+			// never saw that subscription's reservations or cooldown.
 			identity := openAIResetIdentity(account)
-			if identity == "" || identity != preparedIdentity || (leaseIdentity != "" && identity != leaseIdentity) {
+			if identity == "" || identity != preparedIdentity ||
+				((s.reservations != nil || leaseIdentity != "") && identity != leaseIdentity) {
 				return nil, infraerrors.Conflict(openAIResetAccountChangedReason, "account changed before redemption")
 			}
+			// Time-dependent rules are evaluated only after the read returns, so
+			// a window that resets while it blocks cannot authorize spending.
 			switch {
 			case check != nil:
 				err = check(account)
 			case targeted:
-				err = openAIAutoResetDispatchAuthorized(account, evidence.usage, now)
+				err = openAIAutoResetDispatchAuthorized(account, evidence.usage, time.Now())
 			}
 			if err != nil {
 				return nil, err
 			}
-			// The sample that authorized this attempt must still describe the
-			// current weekly window: a window that reset during preparation
-			// leaves no evidence for spending.
-			if s.reservations != nil && !openAIResetUsageEligible(evidence.usage, now) {
+			// The sample that authorized this attempt must describe this
+			// subscription and its current weekly window: a sample taken before a
+			// rebinding, or one whose window reset during preparation, leaves no
+			// evidence for spending.
+			if (s.reservations != nil || targeted) && openAIResetUsageIdentity(evidence.usage) != identity {
+				return nil, infraerrors.Conflict(openAIResetAccountChangedReason, "usage sample belongs to another subscription")
+			}
+			if s.reservations != nil && !openAIResetUsageEligible(evidence.usage, time.Now()) {
 				return nil, infraerrors.Conflict("OPENAI_RESET_USAGE_TOO_LOW", "7-day usage must be strictly above 20% before resetting")
 			}
 			if !recovered && s.reservations != nil {

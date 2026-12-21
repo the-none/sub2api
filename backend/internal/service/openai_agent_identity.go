@@ -292,16 +292,17 @@ func ensureAgentIdentityTaskForAccount(ctx context.Context, repo AccountReposito
 	if currentTaskID != "" && (expectedTaskID == "" || currentTaskID != expectedTaskID) {
 		return nil
 	}
+	// Registration is a network call; an administrator may rebind the account
+	// meanwhile. Snapshot what the new task belongs to so the write-back cannot
+	// restore the old subscription over newer credentials.
+	expected := &Account{ID: credAccount.ID, Platform: credAccount.Platform, Type: credAccount.Type,
+		ParentAccountID: credAccount.ParentAccountID, ProxyID: credAccount.ProxyID,
+		Credentials: shallowCopyMap(credAccount.Credentials)}
 	newTaskID, err := registerAgentIdentityTask(ctx, credAccount)
 	if err != nil {
 		return err
 	}
-	credentials := make(map[string]any, len(credAccount.Credentials)+1)
-	for key, value := range credAccount.Credentials {
-		credentials[key] = value
-	}
-	credentials["task_id"] = newTaskID
-	if err := persistAccountCredentials(ctx, repo, credAccount, credentials); err != nil {
+	if err := persistAgentIdentityTask(ctx, repo, credAccount, expected, newTaskID); err != nil {
 		return err
 	}
 	if !account.IsShadow() && account != credAccount {
@@ -311,6 +312,72 @@ func ensureAgentIdentityTaskForAccount(ctx context.Context, repo AccountReposito
 		wsInvalidator.InvalidateAgentIdentityWSConnections(credAccount.ID)
 	}
 	return nil
+}
+
+var errAgentIdentityChangedDuringTaskRecovery = errors.New("agent identity credentials changed during task recovery")
+
+// agentIdentityTaskOwner names the subscription and runtime a task is bound to.
+func agentIdentityTaskOwner(account *Account) string {
+	if account == nil {
+		return ""
+	}
+	return strings.Join([]string{
+		openAIResetIdentity(account),
+		strings.TrimSpace(account.GetCredential("agent_runtime_id")),
+		strings.TrimSpace(account.GetCredential("agent_private_key")),
+	}, "\x00")
+}
+
+// persistAgentIdentityTask stores a newly registered task only while the
+// account still holds the credentials it was registered for. A rebinding to
+// another subscription or runtime wins and stops the recovery; a task stored
+// meanwhile by another worker for the same owner is reused; unrelated edits
+// are kept by reapplying only the new task ID.
+func persistAgentIdentityTask(ctx context.Context, repo AccountRepository, credAccount, expected *Account, taskID string) error {
+	owner := agentIdentityTaskOwner(expected)
+	withTask := func(credentials map[string]any) map[string]any {
+		next := shallowCopyMap(credentials)
+		if next == nil {
+			next = map[string]any{}
+		}
+		next["task_id"] = taskID
+		return next
+	}
+	if repo == nil || expected.ID <= 0 {
+		return persistAccountCredentials(ctx, repo, credAccount, withTask(expected.Credentials))
+	}
+	conditional, ok := repo.(OpenAIOAuthRefreshSuccessRepository)
+	for attempt := 0; attempt < 3; attempt++ {
+		if ok {
+			applied, err := conditional.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, expected.ID, expected.Credentials, expected.ProxyID, withTask(expected.Credentials))
+			if err != nil {
+				return err
+			}
+			if applied {
+				credAccount.Credentials = withTask(expected.Credentials)
+				return nil
+			}
+		}
+		current, err := repo.GetByID(ctx, expected.ID)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.IsCredentialShadow() || !current.IsOpenAIAgentIdentity() || agentIdentityTaskOwner(current) != owner {
+			return errAgentIdentityChangedDuringTaskRecovery
+		}
+		if task := strings.TrimSpace(current.GetCredential("task_id")); task != "" && task != strings.TrimSpace(expected.GetCredential("task_id")) {
+			// Another worker already recovered this owner's task.
+			credAccount.Credentials = shallowCopyMap(current.Credentials)
+			return nil
+		}
+		if !ok {
+			// Repositories without a conditional write: the reread above is the
+			// best available check, and only the task ID is reapplied.
+			return persistAccountCredentials(ctx, repo, credAccount, withTask(current.Credentials))
+		}
+		expected = current
+	}
+	return errAgentIdentityChangedDuringTaskRecovery
 }
 
 func (s *OpenAIGatewayService) ensureAgentIdentityTask(ctx context.Context, account *Account, expectedTaskID string) error {

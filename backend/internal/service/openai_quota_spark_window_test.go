@@ -256,7 +256,7 @@ func TestTargetedResetDispatchCheckReplacesAutomaticRecheck(t *testing.T) {
 	}))
 	defer srv.Close()
 	svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokens, nil), newQuotaRedirectingFactory(srv), nil)
-	usage := &OpenAIQuotaUsage{RateLimit: &OpenAIRateLimit{PrimaryWindow: &OpenAIRateLimitWindow{UsedPercent: 95, LimitWindowSeconds: 604800}}}
+	usage := &OpenAIQuotaUsage{AccountID: account.GetCredential("chatgpt_account_id"), RateLimit: &OpenAIRateLimit{PrimaryWindow: &OpenAIRateLimitWindow{UsedPercent: 95, LimitWindowSeconds: 604800}}}
 	sampled := withOpenAIResetUsage(t.Context(), account.ID, usage)
 	pass := func(*Account) error { return nil }
 
@@ -287,6 +287,18 @@ func TestTargetedResetDispatchCheckReplacesAutomaticRecheck(t *testing.T) {
 	_, err = svc.ResetCreditTargeted(sampled, account.ID, "credit-123", "redeem-456")
 	require.NoError(t, err)
 	require.EqualValues(t, 2, posts.Load())
+
+	// A sample of another subscription never authorizes this one, whether
+	// upstream reported it or the querying credentials identified it.
+	foreign := *usage
+	foreign.AccountID = "subscription-other"
+	_, err = svc.ResetCreditTargeted(withOpenAIResetUsage(t.Context(), account.ID, &foreign), account.ID, "credit-123", "redeem-456")
+	require.Equal(t, openAIResetAccountChangedReason, infraerrors.Reason(err))
+	queried := *usage
+	queried.queryIdentity = shortOpenAIAutoResetHash("subscription-other")
+	_, err = svc.ResetCreditTargeted(withOpenAIResetUsage(t.Context(), account.ID, &queried), account.ID, "credit-123", "redeem-456")
+	require.Equal(t, openAIResetAccountChangedReason, infraerrors.Reason(err))
+	require.EqualValues(t, 2, posts.Load())
 }
 
 func TestResetCreditTargetedSendsStableCreditAndRedeemIDs(t *testing.T) {
@@ -310,7 +322,7 @@ func TestResetCreditTargetedSendsStableCreditAndRedeemIDs(t *testing.T) {
 	svc := NewOpenAIQuotaService(repo, nil, tokenProvider, newQuotaRedirectingFactory(srv), nil)
 	reconciler := &openAIQuotaResetReconcilerRecorder{}
 	svc.SetResetReconciler(reconciler)
-	usage := &OpenAIQuotaUsage{RateLimit: &OpenAIRateLimit{PrimaryWindow: &OpenAIRateLimitWindow{UsedPercent: 100, LimitWindowSeconds: 604800}}}
+	usage := &OpenAIQuotaUsage{AccountID: "account-targeted", RateLimit: &OpenAIRateLimit{PrimaryWindow: &OpenAIRateLimitWindow{UsedPercent: 100, LimitWindowSeconds: 604800}}}
 	result, err := svc.ResetCreditTargeted(withOpenAIResetUsage(context.Background(), account.ID, usage), account.ID, "credit-123", "redeem-456")
 	require.NoError(t, err)
 	require.Equal(t, "ok", result.Code)

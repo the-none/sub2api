@@ -1067,6 +1067,7 @@ func TestOpenAIQuotaAutoReset_ReplayOutcomeAndPreConsumeGuards(t *testing.T) {
 		rateLimitedAt := now.Add(-5 * time.Minute)
 		svc, repo, quota := newResetThresholdTestFixture(t, nil, 1)
 		quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "credit-1", ExpiresAt: now.Add(time.Hour).Format(time.RFC3339)}}
+		quota.usage.AccountID = "acct-501"
 		repo.mu.Lock()
 		repo.account.RateLimitedAt = &rateLimitedAt
 		repo.account.Credentials = map[string]any{

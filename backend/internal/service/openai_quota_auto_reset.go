@@ -403,17 +403,22 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	if err != nil || usage == nil {
 		return failChecking("RESET_CREDIT_QUERY_FAILED", err)
 	}
+
+	// 查询期间管理员可能关闭开关、调整触发窗口或改绑订阅；消费前重新读取账号，确保尚未发出的任务可取消。
+	account, err = s.accountRepo.GetByID(ctx, accountID)
+	if err != nil || account == nil {
+		return err
+	}
+	// A sample of the previous subscription must neither be stored on the
+	// rebound account nor authorize spending; the next pass samples afresh.
+	if openAIResetUsageIdentity(usage) != openAIResetIdentity(account) {
+		return failChecking(openAIResetAccountChangedReason, infraerrors.Conflict(openAIResetAccountChangedReason, "account changed while querying usage"))
+	}
 	if err := s.persistFreshUsage(ctx, accountID, usage, now); err != nil {
 		return failChecking("USAGE_SNAPSHOT_WRITE_FAILED", err)
 	}
 	if usage.RateLimitResetCredits == nil {
 		return failChecking("RESET_CREDIT_DETAILS_UNAVAILABLE", nil)
-	}
-
-	// 查询期间管理员可能关闭开关或调整触发窗口；消费前重新读取账号，确保尚未发出的任务可取消。
-	account, err = s.accountRepo.GetByID(ctx, accountID)
-	if err != nil || account == nil {
-		return err
 	}
 	if !isOpenAIAutoResetCreditAccount(account) {
 		return nil

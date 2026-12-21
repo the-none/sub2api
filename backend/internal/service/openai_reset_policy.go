@@ -53,8 +53,12 @@ func openAIResetNotSentReason(reason string) bool {
 // longer matches the authorized, prepared and leased subscription.
 const openAIResetAccountChangedReason = "OPENAI_RESET_ACCOUNT_CHANGED"
 
-// openAIResetLocalRefusalReason reports reasons only ever produced before any
-// POST of an attempt, so a stored failure with one of them proves nothing was sent.
+// openAIResetLocalRefusalReason reports reasons produced by local checks before
+// a POST that could spend a credit. They do not prove the operation made no
+// HTTP request: an Agent Identity attempt may already have sent a POST that
+// upstream rejected as an invalid task (401, nothing consumed) before its retry
+// was refused. Callers judge the stored reason together with whether this was
+// the first attempt.
 func openAIResetLocalRefusalReason(reason string) bool {
 	switch reason {
 	case openAIResetAccountChangedReason, "OPENAI_RESET_TOO_LATE", "OPENAI_RESET_RETRY_LATER":
@@ -200,6 +204,24 @@ func openAIResetDispatchCheckFor(ctx context.Context, accountID int64) func(*Acc
 
 func openAIResetNoopError() error {
 	return infraerrors.Conflict("OPENAI_RESET_NOTHING_TO_RESET", "upstream has no eligible window to reset; no reset was performed")
+}
+
+// openAIResetUsageIdentity returns the subscription a usage sample describes.
+// Samples queried by this service carry the identity of the credentials that
+// fetched them, which is authoritative: legacy accounts address upstream by
+// organization_id, whose reported account_id differs. Samples without it fall
+// back to the account upstream reported; a sample naming neither binds to none.
+func openAIResetUsageIdentity(usage *OpenAIQuotaUsage) string {
+	if usage == nil {
+		return ""
+	}
+	if usage.queryIdentity != "" {
+		return usage.queryIdentity
+	}
+	if id := strings.TrimSpace(usage.AccountID); id != "" {
+		return shortOpenAIAutoResetHash(id)
+	}
+	return ""
 }
 
 type openAIResetUsageContextKey struct{}
