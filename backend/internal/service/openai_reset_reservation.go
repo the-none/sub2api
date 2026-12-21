@@ -127,6 +127,21 @@ func NewOpenAIResetReservationService(repo OpenAIResetReservationRepository, acc
 
 type openAIResetReservationLease struct {
 	accountID int64
+	// identity is the subscription whose identity lock this lease holds.
+	identity string
+}
+
+// openAIResetLeaseIdentity returns the subscription identity locked by the
+// lease the caller holds for accountID, or "" without such a lease.
+func openAIResetLeaseIdentity(ctx context.Context, accountID int64) string {
+	if ctx == nil {
+		return ""
+	}
+	held, ok := ctx.Value(openAIResetReservationLeaseKey{}).(openAIResetReservationLease)
+	if !ok || held.accountID != accountID {
+		return ""
+	}
+	return held.identity
 }
 
 type openAIResetReservationLeaseKey struct{}
@@ -185,16 +200,15 @@ func (s *OpenAIResetReservationService) lease(ctx context.Context, accountID int
 	if err == nil && account == nil {
 		err = ErrAccountNotFound
 	}
-	if err == nil {
-		if identity := openAIResetIdentity(account); identity != "" {
-			err = acquire("openai:reset:identity:" + identity)
-		}
+	identity := openAIResetIdentity(account)
+	if err == nil && identity != "" {
+		err = acquire("openai:reset:identity:" + identity)
 	}
 	if err != nil {
 		release()
 		return nil, nil, err
 	}
-	return context.WithValue(ctx, openAIResetReservationLeaseKey{}, openAIResetReservationLease{accountID}), release, nil
+	return context.WithValue(ctx, openAIResetReservationLeaseKey{}, openAIResetReservationLease{accountID: accountID, identity: identity}), release, nil
 }
 
 // guardConsumption is used by both legacy manual and threshold reset paths.
@@ -753,7 +767,7 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 	// authorizes weekly spending at the observed usage.
 	dispatchCheck := func(current *Account) error {
 		if !isOpenAIAutoResetCreditAccount(current) || !current.IsActive() || openAIResetIdentity(current) != r.IdentityHash {
-			return infraerrors.Conflict("OPENAI_RESET_ACCOUNT_CHANGED", "account changed before redemption")
+			return infraerrors.Conflict(openAIResetAccountChangedReason, "account changed before redemption")
 		}
 		checkedAt := s.now()
 		if !checkedAt.Before(r.ExpiresAt.Add(-openAIResetReservationCutoff)) {
@@ -820,6 +834,24 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 			nextCheck = scheduleOpenAIResetPreConsumeRetry(s.now().UTC(), r.ExpiresAt, openAIResetRetryInterval)
 		} else {
 			nextCheck = s.now().UTC().Add(openAIResetRetryInterval)
+		}
+		if reason == infraerrors.Reason(ErrIdempotencyRetryBackoff) && firstAttempt {
+			// The callback did not run. AttemptedAt was empty, so every earlier
+			// attempt on this key was persisted as not dispatched; when the stored
+			// failure is also a local pre-dispatch refusal, this claim is withdrawn
+			// like an early cancellation and rechecked once the backoff ends.
+			record, recordErr := s.idempotency.repo.GetByScopeAndKeyHash(postCtx, "openai_reset_reservation", HashIdempotencyKey(key))
+			if recordErr == nil && record != nil && record.Status == IdempotencyStatusFailedRetryable &&
+				record.ErrorReason != nil && openAIResetLocalRefusalReason(*record.ErrorReason) {
+				retryAt := s.now().UTC().Add(time.Second)
+				if record.LockedUntil != nil && record.LockedUntil.After(retryAt) {
+					retryAt = record.LockedUntil.UTC()
+				}
+				r.Status, r.AttemptedAt, r.LastAttemptAt, r.ErrorCode = "pending", priorAttemptedAt, priorLastAttemptAt, priorErrorCode
+				r.OnlyNoopAttempts = onlyNoops
+				r.NextCheckAt = &retryAt
+				return true, s.save(postCtx, r)
+			}
 		}
 		if reason == openAIResetEarlyCancelledReason && r.ExecuteAt.Before(nextCheck) {
 			nextCheck = r.ExecuteAt

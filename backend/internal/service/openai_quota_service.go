@@ -575,6 +575,10 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
 	agentIdentity := s.quotaCredentialAccount(ctx, accountID).IsOpenAIAgentIdentity()
+	// Subscriptions this attempt is bound to: the prepared outbound credentials
+	// and the identity lock held by the reset lease, if any.
+	preparedIdentity := shortOpenAIAutoResetHash(chatGPTAccountID)
+	leaseIdentity := openAIResetLeaseIdentity(ctx, accountID)
 
 	var payload OpenAIQuotaResetResult
 	for recovered := false; ; {
@@ -588,12 +592,15 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 			body["credit_id"] = creditID
 		}
 		// Credentials, clients and agent tasks may take time to prepare, and the
-		// administrator may change the account meanwhile. Every targeted attempt,
-		// including retries, rereads the account right before the POST. A caller
-		// with its own rules (the reservation executor: subscription, deadline and
-		// early-claim authorization) supplies them; otherwise the automatic
-		// threshold rules apply to this attempt's usage sample.
-		if check := openAIResetDispatchCheckFor(ctx, accountID); check != nil || targeted {
+		// administrator may change the account meanwhile. Every attempt, including
+		// retries, rereads the account once right before the POST; that single read
+		// is authorized, matched against the prepared credentials and the held
+		// lease, and supplies the identity whose cooldown is claimed. A caller with
+		// its own rules (the reservation executor: subscription, deadline and
+		// early-claim authorization) supplies them; otherwise targeted attempts
+		// follow the automatic threshold rules for this attempt's usage sample.
+		if check := openAIResetDispatchCheckFor(ctx, accountID); check != nil || targeted || s.reservations != nil {
+			now := time.Now()
 			account, err := s.accountRepo.GetByID(callCtx, accountID)
 			if err == nil && account == nil {
 				err = ErrAccountNotFound
@@ -601,18 +608,29 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 			if err != nil {
 				return nil, fmt.Errorf("recheck reset authorization: %w", err)
 			}
-			if check != nil {
+			identity := openAIResetIdentity(account)
+			if identity == "" || identity != preparedIdentity || (leaseIdentity != "" && identity != leaseIdentity) {
+				return nil, infraerrors.Conflict(openAIResetAccountChangedReason, "account changed before redemption")
+			}
+			switch {
+			case check != nil:
 				err = check(account)
-			} else {
-				err = openAIAutoResetDispatchAuthorized(account, evidence.usage, time.Now())
+			case targeted:
+				err = openAIAutoResetDispatchAuthorized(account, evidence.usage, now)
 			}
 			if err != nil {
 				return nil, err
 			}
-		}
-		if !recovered && s.reservations != nil {
-			if err := s.reservations.claimConsumptionInterval(ctx, accountID); err != nil {
-				return nil, err
+			// The sample that authorized this attempt must still describe the
+			// current weekly window: a window that reset during preparation
+			// leaves no evidence for spending.
+			if s.reservations != nil && !openAIResetUsageEligible(evidence.usage, now) {
+				return nil, infraerrors.Conflict("OPENAI_RESET_USAGE_TOO_LOW", "7-day usage must be strictly above 20% before resetting")
+			}
+			if !recovered && s.reservations != nil {
+				if err := s.reservations.claimConsumptionInterval(ctx, identity); err != nil {
+					return nil, err
+				}
 			}
 		}
 		setOpenAIResetDispatched(ctx, true)

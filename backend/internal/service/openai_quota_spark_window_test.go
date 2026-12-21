@@ -262,7 +262,7 @@ func TestTargetedResetDispatchCheckReplacesAutomaticRecheck(t *testing.T) {
 
 	_, err := svc.ResetCreditTargeted(sampled, account.ID, "credit-123", "redeem-456")
 	require.Equal(t, "OPENAI_AUTO_RESET_DISABLED", infraerrors.Reason(err))
-	_, err = svc.ResetCreditTargeted(context.WithValue(sampled, openAIResetReservationLeaseKey{}, openAIResetReservationLease{account.ID}), account.ID, "credit-123", "redeem-456")
+	_, err = svc.ResetCreditTargeted(context.WithValue(sampled, openAIResetReservationLeaseKey{}, openAIResetReservationLease{accountID: account.ID}), account.ID, "credit-123", "redeem-456")
 	require.Equal(t, "OPENAI_AUTO_RESET_DISABLED", infraerrors.Reason(err), "a lease alone grants nothing")
 	_, err = svc.ResetCreditTargeted(withOpenAIResetDispatchCheck(sampled, account.ID+1, pass), account.ID, "credit-123", "redeem-456")
 	require.Equal(t, "OPENAI_AUTO_RESET_DISABLED", infraerrors.Reason(err), "a check for another account does not apply")

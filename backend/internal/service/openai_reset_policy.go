@@ -37,12 +37,30 @@ func openAIResetReservationEarlyAuthorized(account *Account, utilization7d float
 const openAIAutoResetThresholdNotReachedReason = "OPENAI_AUTO_RESET_THRESHOLD_NOT_REACHED"
 
 func openAIResetNotSent(err error) bool {
-	switch infraerrors.Reason(err) {
+	return openAIResetNotSentReason(infraerrors.Reason(err))
+}
+
+func openAIResetNotSentReason(reason string) bool {
+	switch reason {
 	case "OPENAI_RESET_COOLDOWN", "OPENAI_RESET_USAGE_TOO_LOW", "OPENAI_RESET_LOCK_UNAVAILABLE", "OPENAI_RESET_BUSY", "OPENAI_RESET_RESERVED",
 		openAIResetEarlyCancelledReason, openAIAutoResetThresholdNotReachedReason:
 		return true
 	}
 	return false
+}
+
+// openAIResetAccountChangedReason: the account reread right before dispatch no
+// longer matches the authorized, prepared and leased subscription.
+const openAIResetAccountChangedReason = "OPENAI_RESET_ACCOUNT_CHANGED"
+
+// openAIResetLocalRefusalReason reports reasons only ever produced before any
+// POST of an attempt, so a stored failure with one of them proves nothing was sent.
+func openAIResetLocalRefusalReason(reason string) bool {
+	switch reason {
+	case openAIResetAccountChangedReason, "OPENAI_RESET_TOO_LATE", "OPENAI_RESET_RETRY_LATER":
+		return true
+	}
+	return openAIResetNotSentReason(reason)
 }
 
 // This is the administrator's spending policy, not a claim about upstream
@@ -222,12 +240,9 @@ func setOpenAIResetDispatched(ctx context.Context, value bool) {
 // Called under the account/identity lease by every real redemption path.
 // The cooldown key is intentionally NOT released with that lease: it limits
 // attempts across workers, aliases, manual actions and application restarts.
-func (s *OpenAIResetReservationService) claimConsumptionInterval(ctx context.Context, accountID int64) error {
-	account, err := s.accounts.GetByID(ctx, accountID)
-	if err != nil {
-		return err
-	}
-	identity := openAIResetIdentity(account)
+//
+// identity must come from the same account read that authorized the dispatch.
+func (s *OpenAIResetReservationService) claimConsumptionInterval(ctx context.Context, identity string) error {
 	if identity == "" || s.locks == nil {
 		return infraerrors.ServiceUnavailable("OPENAI_RESET_LOCK_UNAVAILABLE", "reset coordination is unavailable")
 	}

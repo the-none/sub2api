@@ -135,7 +135,7 @@ func TestResetDispatchRecheckedAfterPreparation(t *testing.T) {
 			}
 			if tc.posts == 0 && mode != "waiting" {
 				// Nothing was sent, so the shared consumption interval stays free.
-				require.NoError(t, s.claimConsumptionInterval(t.Context(), 12))
+				require.NoError(t, s.claimConsumptionInterval(t.Context(), openAIResetIdentity(accounts.account)))
 			}
 		})
 	}
@@ -153,9 +153,10 @@ func TestResetCreditShadowRejectedBeforeUpstreamQuery(t *testing.T) {
 		var reads, posts atomic.Int32
 		body := fmt.Sprintf(`{"rate_limit":{"secondary_window":{"used_percent":%g,"limit_window_seconds":604800}}}`, used)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodGet {
+			switch r.Method {
+			case http.MethodGet:
 				reads.Add(1)
-			} else if r.Method == http.MethodPost {
+			case http.MethodPost:
 				posts.Add(1)
 			}
 			w.Header().Set("Content-Type", "application/json")
