@@ -655,6 +655,12 @@ func (s *OpenAIGatewayService) refreshOpenAIAgentIdentityHeaders(ctx context.Con
 	if !credAccount.IsOpenAIAgentIdentity() {
 		return cloneHeader(headers), nil
 	}
+	if subscription := agentIdentityHeaderValue(headers, "chatgpt-account-id"); subscription != "" &&
+		subscription != strings.TrimSpace(credAccount.GetChatGPTAccountID()) {
+		// The headers were built for another subscription; never sign them
+		// with this owner's runtime.
+		return nil, errAgentIdentityChangedDuringTaskRecovery
+	}
 	refreshed := cloneHeader(headers)
 	if refreshed == nil {
 		refreshed = make(http.Header)
@@ -665,6 +671,41 @@ func (s *OpenAIGatewayService) refreshOpenAIAgentIdentityHeaders(ctx context.Con
 	}
 	refreshed.Set("Authorization", authHeaders.Get("Authorization"))
 	return refreshed, nil
+}
+
+// openAIWSCredentialIdentity returns the upstream identity a WS acquire for
+// account may use and the account that owns the credential (a shadow's
+// parent). Agent Identity authorization is only produced per dial by
+// HeadersFactory, so its identity is taken from the credential account the
+// headers were built for: the subscription header plus the runtime.
+func (s *OpenAIGatewayService) openAIWSCredentialIdentity(ctx context.Context, account *Account, headers http.Header) (string, int64, error) {
+	if account == nil {
+		return openAIWSCredentialIdentityFromHeaders(headers), 0, nil
+	}
+	credAccount := account
+	if account.IsShadow() {
+		resolved, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+		if err != nil {
+			return "", 0, err
+		}
+		if err := checkAgentIdentityShadowSigner(ctx, account, resolved); err != nil {
+			return "", 0, err
+		}
+		credAccount = resolved
+	}
+	subscription := agentIdentityHeaderValue(headers, "chatgpt-account-id")
+	if credAccount.IsOpenAIOAuthLike() && subscription != "" && subscription != strings.TrimSpace(credAccount.GetChatGPTAccountID()) {
+		// The headers were built for another owner.
+		return "", 0, errAgentIdentityChangedDuringTaskRecovery
+	}
+	if !credAccount.IsOpenAIAgentIdentity() {
+		return openAIWSCredentialIdentityFromHeaders(headers), credAccount.ID, nil
+	}
+	runtimeID := strings.TrimSpace(credAccount.GetCredential("agent_runtime_id"))
+	if runtimeID == "" {
+		return "", 0, errors.New("agent identity runtime id is empty")
+	}
+	return openAIWSCredentialIdentity(subscription, openAIWSAgentCredential(runtimeID)), credAccount.ID, nil
 }
 
 // recoverAgentIdentityTask recovers the task of a caller-held credential

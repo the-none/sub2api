@@ -698,7 +698,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if account == nil {
 		return errors.New("account is nil")
 	}
-	if err := validateOpenAIWSBearerToken(account, token); err != nil {
+	// The entry point staged the credential account (a shadow's parent).
+	if err := validateOpenAIWSBearerToken(codexAccountIdentitySource(c, account), token); err != nil {
 		return err
 	}
 	if isOpenAIResponsesLiteWebSocketPayload(firstClientMessage) {

@@ -37,10 +37,11 @@ const (
 )
 
 var (
-	errOpenAIWSConnClosed               = errors.New("openai ws connection closed")
-	errOpenAIWSConnQueueFull            = errors.New("openai ws connection queue full")
-	errOpenAIWSPreferredConnUnavailable = errors.New("openai ws preferred connection unavailable")
-	errOpenAIWSPoolChanged              = errors.New("openai ws account pool changed")
+	errOpenAIWSConnClosed                = errors.New("openai ws connection closed")
+	errOpenAIWSConnQueueFull             = errors.New("openai ws connection queue full")
+	errOpenAIWSPreferredConnUnavailable  = errors.New("openai ws preferred connection unavailable")
+	errOpenAIWSPoolChanged               = errors.New("openai ws account pool changed")
+	errOpenAIWSCredentialIdentityChanged = errors.New("openai ws credential identity changed before dial")
 )
 
 type openAIWSDialError struct {
@@ -77,9 +78,19 @@ type openAIWSAcquireRequest struct {
 	// HeadersFactory is evaluated inside dialConn. It exists so credentials
 	// whose authorization is per-dial (Agent Identity) are never cached in
 	// lastAcquire or delayed prewarm state.
-	HeadersFactory  func(context.Context, http.Header) (http.Header, error)
-	ProxyURL        string
-	PreferredConnID string
+	HeadersFactory func(context.Context, http.Header) (http.Header, error)
+	// CredentialIdentity names the upstream identity the request may use (see
+	// openAIWSCredentialIdentityFromHeaders). Empty means it is derived from
+	// Headers; callers whose authorization is only produced by HeadersFactory
+	// must set it. When set, a dial whose actual handshake authenticates as a
+	// different identity is closed instead of returned or pooled.
+	CredentialIdentity string
+	// CredentialOwnerID is the account whose credential the headers were
+	// built from (a shadow's parent). Connections are only reused by requests
+	// for the same owner.
+	CredentialOwnerID int64
+	ProxyURL          string
+	PreferredConnID   string
 	// ForceNewConn: 强制本次获取新连接（避免复用导致连接内续链状态互相污染）。
 	ForceNewConn bool
 	// ForcePreferredConn: 强制本次只使用 PreferredConnID，禁止漂移到其它连接。
@@ -97,6 +108,10 @@ type openAIWSHandshakeCompatibilityKey struct {
 	// reportedIdentity 是握手头中由请求头覆写变量（{{user_id}} 等）生成的部分。
 	// 握手头建连后不可变，上报身份不同的请求绝不能共用连接，否则用户会被张冠李戴。
 	reportedIdentity string
+	// credentialIdentity 是握手实际认证的上游身份（订阅 + 凭据）。连接建立后
+	// 不可变，身份不同的请求绝不能复用该连接，否则输入会送进另一个订阅。
+	credentialIdentity string
+	credentialOwnerID  int64
 }
 
 type openAIWSConnLease struct {
@@ -1157,7 +1172,7 @@ func (p *openAIWSConnPool) acquire(ctx context.Context, req openAIWSAcquireReque
 
 retryAcquire:
 	accountID := req.Account.ID
-	compatibility := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	compatibility := openAIWSAcquireCompatibility(req)
 	routingAffinity := normalizeOpenAIWSRoutingAffinity(req.Headers)
 	effectiveMaxConns := p.effectiveMaxConnsByAccount(req.Account)
 	if effectiveMaxConns <= 0 {
@@ -2160,6 +2175,14 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 			Err:             errors.New("openai ws dialer returned nil connection"),
 		}
 	}
+	actualIdentity := openAIWSCredentialIdentityFromHeaders(headers)
+	if expected := strings.TrimSpace(req.CredentialIdentity); expected != "" && actualIdentity != expected {
+		// The credential changed between building the request and the dial.
+		// Never hand this connection to a request (or the pool) that allows a
+		// different upstream identity.
+		_ = conn.Close()
+		return nil, errOpenAIWSCredentialIdentityChanged
+	}
 	recordOpenAIWSUpstreamMessageLimit(req.Account.ID, handshakeHeaders)
 	id := p.nextConnID(req.Account.ID)
 	pooledConn := newOpenAIWSConn(id, req.Account.ID, conn, handshakeHeaders)
@@ -2167,6 +2190,8 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 	evict := func() { p.evictConn(accountID, id) }
 	pooledConn.onPeerClosed.Store(&evict)
 	pooledConn.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	pooledConn.handshakeCompatibility.credentialIdentity = actualIdentity
+	pooledConn.handshakeCompatibility.credentialOwnerID = req.CredentialOwnerID
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
 	return pooledConn, nil
 }
@@ -2347,7 +2372,65 @@ func cloneOpenAIWSAcquireRequestPtr(req *openAIWSAcquireRequest) *openAIWSAcquir
 func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 	return stringsTrim(a.WSURL) == stringsTrim(b.WSURL) &&
 		stringsTrim(a.ProxyURL) == stringsTrim(b.ProxyURL) &&
-		normalizeOpenAIWSHandshakeCompatibility(a.Account, a.Headers) == normalizeOpenAIWSHandshakeCompatibility(b.Account, b.Headers)
+		openAIWSAcquireCompatibility(a) == openAIWSAcquireCompatibility(b)
+}
+
+// openAIWSAcquireCompatibility is the handshake compatibility an acquire
+// request allows, including the upstream credential identity.
+func openAIWSAcquireCompatibility(req openAIWSAcquireRequest) openAIWSHandshakeCompatibilityKey {
+	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	key.credentialIdentity = openAIWSExpectedCredentialIdentity(req)
+	key.credentialOwnerID = req.CredentialOwnerID
+	return key
+}
+
+func openAIWSExpectedCredentialIdentity(req openAIWSAcquireRequest) string {
+	if identity := strings.TrimSpace(req.CredentialIdentity); identity != "" {
+		return identity
+	}
+	return openAIWSCredentialIdentityFromHeaders(req.Headers)
+}
+
+// openAIWSCredentialIdentityFromHeaders names the upstream identity a
+// handshake authenticates as: the ChatGPT subscription header plus the
+// credential (the Agent Identity runtime of an AgentAssertion, or the bearer
+// kind). Bearer tokens are deliberately not part of it so connections survive
+// an access-token refresh; the owner account is tracked separately. It never
+// contains secret material.
+func openAIWSCredentialIdentityFromHeaders(headers http.Header) string {
+	if headers == nil {
+		return ""
+	}
+	subscription := agentIdentityHeaderValue(headers, "chatgpt-account-id")
+	authorization := agentIdentityHeaderValue(headers, "authorization")
+	credential := ""
+	switch {
+	case strings.HasPrefix(authorization, "AgentAssertion "):
+		if evidence := agentIdentitySigningEvidenceFromHeaders(headers); evidence != nil {
+			credential = openAIWSAgentCredential(evidence.runtimeID)
+		} else {
+			credential = "assertion:" + hashSensitiveValueForLog(authorization)
+		}
+	case len(authorization) > len("Bearer ") && strings.EqualFold(authorization[:len("Bearer ")], "Bearer "):
+		if strings.TrimSpace(authorization[len("Bearer "):]) != "" {
+			credential = "bearer"
+		}
+	case authorization != "" && !strings.EqualFold(authorization, "Bearer"):
+		credential = "other:" + hashSensitiveValueForLog(authorization)
+	}
+	return openAIWSCredentialIdentity(subscription, credential)
+}
+
+func openAIWSAgentCredential(runtimeID string) string {
+	return "agent:" + strings.TrimSpace(runtimeID)
+}
+
+func openAIWSCredentialIdentity(subscription, credential string) string {
+	subscription = strings.TrimSpace(subscription)
+	if subscription == "" && credential == "" {
+		return ""
+	}
+	return "subscription=" + subscription + ";credential=" + credential
 }
 
 func normalizeOpenAIWSBetaFeatures(headers http.Header) string {

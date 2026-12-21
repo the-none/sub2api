@@ -87,10 +87,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	// A handler may reuse the same gin context across account failover attempts.
 	// Never let an OAuth attempt's response aliases leak into the next account.
 	setCodexToolNameReverse(c, nil)
-	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
+	credAccount, err := s.prepareCodexAccountIdentitySource(ctx, c, account)
+	if err != nil {
 		return err
 	}
-	if err := validateOpenAIWSBearerToken(account, token); err != nil {
+	if err := validateOpenAIWSBearerToken(credAccount, token); err != nil {
 		return err
 	}
 
@@ -968,6 +969,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
+	credentialIdentity, credentialOwnerID, identityErr := s.openAIWSCredentialIdentity(ctx, account, wsHeaders)
+	if identityErr != nil {
+		return fmt.Errorf("resolve ws credential identity: %w", identityErr)
+	}
 	baseAcquireReq := openAIWSAcquireRequest{
 		Account: account,
 		WSURL:   wsURL,
@@ -975,6 +980,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
 			return s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
 		},
+		CredentialIdentity: credentialIdentity,
+		CredentialOwnerID:  credentialOwnerID,
 		ProxyURL: func() string {
 			if account.ProxyID != nil && account.Proxy != nil {
 				return account.Proxy.URL()
