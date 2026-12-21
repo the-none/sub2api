@@ -140,8 +140,9 @@ func TestResetReservationLeadPolicy(t *testing.T) {
 }
 
 func TestResetCreditPolicySharedAcrossAliasesAndManualTargetedPaths(t *testing.T) {
-	account := &Account{ID: 100, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive,
-		Credentials: map[string]any{"chatgpt_account_id": "shared-subscription"}}
+	account := &Account{ID: 100, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
+		Credentials: map[string]any{"chatgpt_account_id": "shared-subscription"},
+		Extra:       map[string]any{OpenAIAutoResetCreditEnabledExtraKey: true}}
 	alias := *account
 	alias.ID = 101
 	repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{100: account, 101: &alias}}
@@ -414,4 +415,29 @@ func TestResetReservationNeverRedeemsAtOrAfterTargetDeadline(t *testing.T) {
 			}
 		})
 	}
+}
+
+type resetLeaseCaptureQuota struct {
+	*autoResetTestQuota
+	leaseHeld []bool
+}
+
+func (q *resetLeaseCaptureQuota) ResetCreditTargeted(ctx context.Context, accountID int64, creditID, redeemRequestID string) (*OpenAIQuotaResetResult, error) {
+	q.leaseHeld = append(q.leaseHeld, openAIResetReservationLeaseHeld(ctx, accountID))
+	return q.autoResetTestQuota.ResetCreditTargeted(ctx, accountID, creditID, redeemRequestID)
+}
+
+// The quota service exempts reservation dispatch from the automatic-reset opt-in
+// recheck only when the executor's lease reaches ResetCreditTargeted.
+func TestResetReservationDispatchCarriesLeaseForOptInExemption(t *testing.T) {
+	s, _, _, quota := reservationFixture(t)
+	capture := &resetLeaseCaptureQuota{autoResetTestQuota: quota}
+	s.quota = capture
+	ctx := context.Background()
+	view, err := s.Create(ctx, 12, 20)
+	require.NoError(t, err)
+	s.now = func() time.Time { return view.ExecuteAt }
+	_, err = s.Process(ctx, 12)
+	require.NoError(t, err)
+	require.Equal(t, []bool{true}, capture.leaseHeld)
 }

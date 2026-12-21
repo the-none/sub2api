@@ -197,6 +197,16 @@ func (s *OpenAIResetReservationService) lease(ctx context.Context, accountID int
 	return context.WithValue(ctx, openAIResetReservationLeaseKey{}, openAIResetReservationLease{accountID}), release, nil
 }
 
+// openAIResetReservationLeaseHeld reports whether the caller is the reservation
+// executor that already holds this account's lease.
+func openAIResetReservationLeaseHeld(ctx context.Context, accountID int64) bool {
+	if ctx == nil {
+		return false
+	}
+	held, ok := ctx.Value(openAIResetReservationLeaseKey{}).(openAIResetReservationLease)
+	return ok && held.accountID == accountID
+}
+
 // guardConsumption is used by both legacy manual and threshold reset paths.
 // An active reservation owns that subscription's next reset. The reservation
 // executor calls the quota service with its already-held lease.
@@ -451,7 +461,7 @@ func (s *OpenAIResetReservationService) Create(ctx context.Context, accountID in
 	if err := s.save(ctx, r); err != nil {
 		return nil, err
 	}
-	NotifyOpenAIAutoResetCredit(accountID)
+	notifyOpenAIAutoReset(accountID)
 	return r.View(), nil
 }
 
