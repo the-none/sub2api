@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -85,12 +87,14 @@ type openAIWSAcquireRequest struct {
 	// must set it. When set, a dial whose actual handshake authenticates as a
 	// different identity is closed instead of returned or pooled.
 	CredentialIdentity string
-	// CredentialOwnerID is the account whose credential the headers were
-	// built from (a shadow's parent). Connections are only reused by requests
-	// for the same owner.
-	CredentialOwnerID int64
-	ProxyURL          string
-	PreferredConnID   string
+	// CredentialOwner names the account whose credential the headers were
+	// built from (a shadow's parent) and that credential's stable upstream
+	// identity (see OpenAIGatewayService.openAIWSCredentialIdentity). It is
+	// opaque to the pool and never contains secret material. Connections are
+	// only reused by requests for the same owner and the same WSURL.
+	CredentialOwner string
+	ProxyURL        string
+	PreferredConnID string
 	// ForceNewConn: 强制本次获取新连接（避免复用导致连接内续链状态互相污染）。
 	ForceNewConn bool
 	// ForcePreferredConn: 强制本次只使用 PreferredConnID，禁止漂移到其它连接。
@@ -111,7 +115,9 @@ type openAIWSHandshakeCompatibilityKey struct {
 	// credentialIdentity 是握手实际认证的上游身份（订阅 + 凭据）。连接建立后
 	// 不可变，身份不同的请求绝不能复用该连接，否则输入会送进另一个订阅。
 	credentialIdentity string
-	credentialOwnerID  int64
+	// credentialOwner 绑定凭据所属账号、凭据的稳定身份和实际拨号目标
+	// （见 openAIWSCredentialOwnerBinding）；任一不同都不能复用该连接。
+	credentialOwner string
 }
 
 type openAIWSConnLease struct {
@@ -2191,7 +2197,7 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 	pooledConn.onPeerClosed.Store(&evict)
 	pooledConn.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
 	pooledConn.handshakeCompatibility.credentialIdentity = actualIdentity
-	pooledConn.handshakeCompatibility.credentialOwnerID = req.CredentialOwnerID
+	pooledConn.handshakeCompatibility.credentialOwner = openAIWSCredentialOwnerBinding(req)
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
 	return pooledConn, nil
 }
@@ -2380,8 +2386,19 @@ func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 func openAIWSAcquireCompatibility(req openAIWSAcquireRequest) openAIWSHandshakeCompatibilityKey {
 	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
 	key.credentialIdentity = openAIWSExpectedCredentialIdentity(req)
-	key.credentialOwnerID = req.CredentialOwnerID
+	key.credentialOwner = openAIWSCredentialOwnerBinding(req)
 	return key
+}
+
+// openAIWSCredentialOwnerBinding binds a request that names its credential
+// owner to the target it dials (req.WSURL is the only dial target), so a
+// connection is never reused for another owner, credential or upstream.
+func openAIWSCredentialOwnerBinding(req openAIWSAcquireRequest) string {
+	owner := strings.TrimSpace(req.CredentialOwner)
+	if owner == "" {
+		return ""
+	}
+	return owner + ";target=" + openAIWSCredentialDigest(stringsTrim(req.WSURL))
 }
 
 func openAIWSExpectedCredentialIdentity(req openAIWSAcquireRequest) string {
@@ -2411,14 +2428,29 @@ func openAIWSCredentialIdentityFromHeaders(headers http.Header) string {
 		} else {
 			credential = "assertion:" + hashSensitiveValueForLog(authorization)
 		}
-	case len(authorization) > len("Bearer ") && strings.EqualFold(authorization[:len("Bearer ")], "Bearer "):
-		if strings.TrimSpace(authorization[len("Bearer "):]) != "" {
-			credential = "bearer"
-		}
+	case openAIWSBearerToken(headers) != "":
+		credential = "bearer"
 	case authorization != "" && !strings.EqualFold(authorization, "Bearer"):
 		credential = "other:" + hashSensitiveValueForLog(authorization)
 	}
 	return openAIWSCredentialIdentity(subscription, credential)
+}
+
+// openAIWSBearerToken returns the bearer token of headers, or "".
+func openAIWSBearerToken(headers http.Header) string {
+	authorization := agentIdentityHeaderValue(headers, "authorization")
+	const prefix = "Bearer "
+	if len(authorization) <= len(prefix) || !strings.EqualFold(authorization[:len(prefix)], prefix) {
+		return ""
+	}
+	return strings.TrimSpace(authorization[len(prefix):])
+}
+
+// openAIWSCredentialDigest is an irreversible, domain-separated digest of a
+// credential, used to tell credentials apart without keeping them.
+func openAIWSCredentialDigest(credential string) string {
+	sum := sha256.Sum256([]byte("sub2api-openai-ws-credential:" + credential))
+	return hex.EncodeToString(sum[:16])
 }
 
 func openAIWSAgentCredential(runtimeID string) string {

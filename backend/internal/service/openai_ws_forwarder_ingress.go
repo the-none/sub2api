@@ -969,7 +969,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
-	credentialIdentity, credentialOwnerID, identityErr := s.openAIWSCredentialIdentity(ctx, account, wsHeaders)
+	credentialIdentity, credentialOwner, identityErr := s.openAIWSCredentialIdentity(ctx, account, wsHeaders)
 	if identityErr != nil {
 		return fmt.Errorf("resolve ws credential identity: %w", identityErr)
 	}
@@ -981,7 +981,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
 		},
 		CredentialIdentity: credentialIdentity,
-		CredentialOwnerID:  credentialOwnerID,
+		CredentialOwner:    credentialOwner,
 		ProxyURL: func() string {
 			if account.ProxyID != nil && account.Proxy != nil {
 				return account.Proxy.URL()

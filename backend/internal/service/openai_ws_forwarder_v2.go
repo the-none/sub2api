@@ -173,7 +173,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if buildHdrErr != nil {
 		return nil, fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
-	credentialIdentity, credentialOwnerID, identityErr := s.openAIWSCredentialIdentity(ctx, account, wsHeaders)
+	credentialIdentity, credentialOwner, identityErr := s.openAIWSCredentialIdentity(ctx, account, wsHeaders)
 	if identityErr != nil {
 		return nil, fmt.Errorf("resolve ws credential identity: %w", identityErr)
 	}
@@ -220,7 +220,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			return s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
 		},
 		CredentialIdentity: credentialIdentity,
-		CredentialOwnerID:  credentialOwnerID,
+		CredentialOwner:    credentialOwner,
 		PreferredConnID:    preferredConnID,
 		ForceNewConn:       forceNewConn,
 		ProxyURL: func() string {

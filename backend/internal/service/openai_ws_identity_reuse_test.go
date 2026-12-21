@@ -244,7 +244,7 @@ func TestOpenAIWSIngressBindsConnToCredentialIdentity(t *testing.T) {
 						done <- err
 						return
 					}
-					defer conn.CloseNow()
+					defer func() { _ = conn.CloseNow() }()
 					c, _ := gin.CreateTestContext(httptest.NewRecorder())
 					c.Request = request
 					SetOpenAIClientTransport(c, OpenAIClientTransportWS)
@@ -265,7 +265,7 @@ func TestOpenAIWSIngressBindsConnToCredentialIdentity(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				defer client.CloseNow()
+				defer func() { _ = client.CloseNow() }()
 				payload := fmt.Sprintf(`{"type":"response.create","model":"gpt-5.3-codex-spark","stream":true,"store":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}]}`, marker)
 				if err = client.Write(ctx, coderws.MessageText, []byte(payload)); err != nil {
 					return err
@@ -364,7 +364,7 @@ func TestOpenAIWSDialRefusesConnForOtherCredentialIdentity(t *testing.T) {
 	base := http.Header{}
 	base.Set("chatgpt-account-id", "A")
 	allowed := openAIWSCredentialIdentity("A", "bearer")
-	req := openAIWSAcquireRequest{Account: account, WSURL: "wss://example.invalid/ws", Headers: base, CredentialIdentity: allowed, CredentialOwnerID: 7,
+	req := openAIWSAcquireRequest{Account: account, WSURL: "wss://example.invalid/ws", Headers: base, CredentialIdentity: allowed, CredentialOwner: "account=7;token:x",
 		HeadersFactory: func(_ context.Context, h http.Header) (http.Header, error) {
 			h = h.Clone()
 			h.Set("chatgpt-account-id", "B")
@@ -392,8 +392,8 @@ func TestOpenAIWSDialRefusesConnForOtherCredentialIdentity(t *testing.T) {
 	require.Equal(t, lease.ConnID(), reused.ConnID())
 	reused.Release()
 
-	// Same subscription but another owner account: never reused.
-	req.CredentialOwnerID = 8
+	// Same subscription but another owner: never reused.
+	req.CredentialOwner = "account=8;token:x"
 	other, err := pool.Acquire(t.Context(), req)
 	require.NoError(t, err)
 	require.NotEqual(t, lease.ConnID(), other.ConnID())
