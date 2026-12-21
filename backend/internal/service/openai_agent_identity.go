@@ -254,6 +254,9 @@ func ensureAgentIdentityTaskForAccount(ctx context.Context, repo AccountReposito
 	if currentTaskID != "" && (expectedTaskID == "" || currentTaskID != expectedTaskID) {
 		return nil
 	}
+	// The owner whose task failed: the caller's snapshot that signed the request
+	// (for a shadow, the parent resolved for it).
+	requestOwner := agentIdentityTaskOwner(credAccount)
 	if taskMu == nil {
 		return errors.New("agent identity task lock is unavailable")
 	}
@@ -280,11 +283,16 @@ func ensureAgentIdentityTaskForAccount(ctx context.Context, repo AccountReposito
 					refreshed = resolved
 				}
 			}
-			if refreshed.IsOpenAIAgentIdentity() {
-				credAccount = refreshed
-				if !account.IsShadow() {
-					account.Credentials = shallowCopyMap(credAccount.Credentials)
-				}
+			// A rebinding to another subscription, runtime or key since the
+			// failed request ends this recovery: its retry would resend the
+			// request under an owner that scheduling never selected. Only a new
+			// task stored for the same owner may be reused.
+			if !refreshed.IsOpenAIAgentIdentity() || agentIdentityTaskOwner(refreshed) != requestOwner {
+				return errAgentIdentityChangedDuringTaskRecovery
+			}
+			credAccount = refreshed
+			if !account.IsShadow() {
+				account.Credentials = shallowCopyMap(credAccount.Credentials)
 			}
 		}
 	}

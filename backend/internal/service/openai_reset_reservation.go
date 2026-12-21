@@ -437,8 +437,8 @@ func (s *OpenAIResetReservationService) Create(ctx context.Context, accountID in
 	if err != nil {
 		return nil, err
 	}
-	if usage == nil || usage.RateLimitResetCredits == nil || usage.AccountID == "" ||
-		shortOpenAIAutoResetHash(strings.TrimSpace(usage.AccountID)) != openAIResetIdentity(account) {
+	if usage == nil || usage.RateLimitResetCredits == nil || openAIResetUsageIdentity(usage) == "" ||
+		openAIResetUsageIdentity(usage) != openAIResetIdentity(account) {
 		return nil, infraerrors.Conflict("OPENAI_RESET_DETAILS_UNAVAILABLE", "subscription identity and reset details could not be confirmed")
 	}
 	candidate, err := selectOpenAIAutoResetCandidate(usage.autoResetCandidates, usage.RateLimitResetCredits.AvailableCount, nil, "")
@@ -646,8 +646,8 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 		r.ErrorCode = "RESET_QUERY_FAILED"
 		return true, s.save(ctx, r)
 	}
-	if usage == nil || usage.RateLimitResetCredits == nil || usage.AccountID == "" ||
-		shortOpenAIAutoResetHash(strings.TrimSpace(usage.AccountID)) != r.IdentityHash ||
+	if usage == nil || usage.RateLimitResetCredits == nil || openAIResetUsageIdentity(usage) == "" ||
+		openAIResetUsageIdentity(usage) != r.IdentityHash ||
 		len(usage.autoResetCandidates) < usage.RateLimitResetCredits.AvailableCount {
 		r.ErrorCode = "RESET_DETAILS_UNCONFIRMED"
 		return true, s.save(ctx, r)
