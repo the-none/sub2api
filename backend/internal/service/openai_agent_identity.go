@@ -236,16 +236,36 @@ func registerAgentIdentityTask(ctx context.Context, account *Account) (string, e
 }
 
 func ensureAgentIdentityTaskForAccount(ctx context.Context, repo AccountRepository, wsInvalidator agentIdentityWSConnectionInvalidator, taskMu *sync.Mutex, account *Account, expectedTaskID string) error {
-	if account == nil || !account.IsOpenAIAgentIdentity() {
+	return ensureAgentIdentityTaskWithEvidence(ctx, repo, wsInvalidator, taskMu, account, expectedTaskID, nil)
+}
+
+// ensureAgentIdentityTaskWithEvidence recovers the task of the owner that
+// signed the failed request. A non-shadow caller passes its own snapshot,
+// which is that owner. A shadow row stores no credentials, so the parent it
+// borrows from can only be tied to the failed request by evidence taken from
+// the headers actually sent; without it the recovery is refused rather than
+// retried under whatever the parent holds now.
+func ensureAgentIdentityTaskWithEvidence(ctx context.Context, repo AccountRepository, wsInvalidator agentIdentityWSConnectionInvalidator, taskMu *sync.Mutex, account *Account, expectedTaskID string, evidence *agentIdentitySigningEvidence) error {
+	if account == nil {
 		return nil
 	}
 	credAccount := account
-	if account.IsShadow() {
+	shadow := account.IsShadow()
+	if shadow {
+		if evidence == nil {
+			return errAgentIdentityShadowRecoveryUnverified
+		}
 		resolved, err := resolveCredentialAccount(ctx, repo, account)
 		if err != nil {
 			return err
 		}
+		if !agentIdentityShadowParentMatches(resolved, evidence) {
+			return errAgentIdentityChangedDuringTaskRecovery
+		}
 		credAccount = resolved
+		expectedTaskID = evidence.taskID
+	} else if !account.IsOpenAIAgentIdentity() {
+		return nil
 	}
 	if credAccount == nil || !credAccount.IsOpenAIAgentIdentity() {
 		return errors.New("agent identity credentials are unavailable")
@@ -255,7 +275,7 @@ func ensureAgentIdentityTaskForAccount(ctx context.Context, repo AccountReposito
 		return nil
 	}
 	// The owner whose task failed: the caller's snapshot that signed the request
-	// (for a shadow, the parent resolved for it).
+	// (for a shadow, the parent verified against the signed request).
 	requestOwner := agentIdentityTaskOwner(credAccount)
 	if taskMu == nil {
 		return errors.New("agent identity task lock is unavailable")
@@ -286,12 +306,14 @@ func ensureAgentIdentityTaskForAccount(ctx context.Context, repo AccountReposito
 			// A rebinding to another subscription, runtime or key since the
 			// failed request ends this recovery: its retry would resend the
 			// request under an owner that scheduling never selected. Only a new
-			// task stored for the same owner may be reused.
-			if !refreshed.IsOpenAIAgentIdentity() || agentIdentityTaskOwner(refreshed) != requestOwner {
+			// task stored for the same owner may be reused. A shadow also stops
+			// once its parent may no longer lend credentials.
+			if !refreshed.IsOpenAIAgentIdentity() || agentIdentityTaskOwner(refreshed) != requestOwner ||
+				(shadow && (refreshed.IsShadow() || !refreshed.IsCredentialUsableForShadow())) {
 				return errAgentIdentityChangedDuringTaskRecovery
 			}
 			credAccount = refreshed
-			if !account.IsShadow() {
+			if !shadow {
 				account.Credentials = shallowCopyMap(credAccount.Credentials)
 			}
 		}
@@ -313,7 +335,7 @@ func ensureAgentIdentityTaskForAccount(ctx context.Context, repo AccountReposito
 	if err := persistAgentIdentityTask(ctx, repo, credAccount, expected, newTaskID); err != nil {
 		return err
 	}
-	if !account.IsShadow() && account != credAccount {
+	if !shadow && account != credAccount {
 		account.Credentials = shallowCopyMap(credAccount.Credentials)
 	}
 	if wsInvalidator != nil {
@@ -322,7 +344,120 @@ func ensureAgentIdentityTaskForAccount(ctx context.Context, repo AccountReposito
 	return nil
 }
 
-var errAgentIdentityChangedDuringTaskRecovery = errors.New("agent identity credentials changed during task recovery")
+var (
+	errAgentIdentityChangedDuringTaskRecovery = errors.New("agent identity credentials changed during task recovery")
+	errAgentIdentityShadowRecoveryUnverified  = errors.New("agent identity task recovery for a credential shadow requires the signed request")
+)
+
+// agentIdentitySigningEvidence is what a sent request proves about the owner
+// that signed it: the assertion fields and signature, plus the subscription
+// header sent beside it. It holds no private key material.
+type agentIdentitySigningEvidence struct {
+	runtimeID        string
+	taskID           string
+	timestamp        string
+	signature        []byte
+	chatGPTAccountID string
+}
+
+func agentIdentityHeaderValue(headers http.Header, name string) string {
+	if value := strings.TrimSpace(headers.Get(name)); value != "" {
+		return value
+	}
+	for key, values := range headers {
+		if strings.EqualFold(key, name) && len(values) > 0 {
+			return strings.TrimSpace(values[0])
+		}
+	}
+	return ""
+}
+
+// agentIdentitySigningEvidenceFromHeaders reads the AgentAssertion and the
+// ChatGPT account header of a request that was sent. It returns nil when the
+// headers do not carry a well-formed assertion.
+func agentIdentitySigningEvidenceFromHeaders(headers http.Header) *agentIdentitySigningEvidence {
+	if headers == nil {
+		return nil
+	}
+	const prefix = "AgentAssertion "
+	authorization := agentIdentityHeaderValue(headers, "Authorization")
+	if !strings.HasPrefix(authorization, prefix) {
+		return nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(strings.TrimPrefix(authorization, prefix)))
+	if err != nil {
+		return nil
+	}
+	var envelope map[string]string
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil
+	}
+	signature, err := base64.StdEncoding.DecodeString(envelope["signature"])
+	if err != nil || len(signature) != ed25519.SignatureSize {
+		return nil
+	}
+	evidence := &agentIdentitySigningEvidence{
+		runtimeID:        envelope["agent_runtime_id"],
+		taskID:           envelope["task_id"],
+		timestamp:        envelope["timestamp"],
+		signature:        signature,
+		chatGPTAccountID: agentIdentityHeaderValue(headers, "chatgpt-account-id"),
+	}
+	if evidence.runtimeID == "" || evidence.taskID == "" || evidence.timestamp == "" {
+		return nil
+	}
+	return evidence
+}
+
+// agentIdentityShadowParentMatches reports whether parent is still the owner
+// that signed the request described by evidence and may still lend its
+// credentials to a shadow: same runtime, same subscription header and a
+// signature that verifies under the parent's current key.
+func agentIdentityShadowParentMatches(parent *Account, evidence *agentIdentitySigningEvidence) bool {
+	if parent == nil || evidence == nil || parent.IsShadow() || !parent.IsOpenAIAgentIdentity() || !parent.IsCredentialUsableForShadow() {
+		return false
+	}
+	if strings.TrimSpace(parent.GetCredential("agent_runtime_id")) != evidence.runtimeID ||
+		parent.GetChatGPTAccountID() != evidence.chatGPTAccountID {
+		return false
+	}
+	privateKey, err := agentIdentityPrivateKey(parent)
+	if err != nil {
+		return false
+	}
+	publicKey, ok := privateKey.Public().(ed25519.PublicKey)
+	if !ok {
+		return false
+	}
+	payload := []byte(evidence.runtimeID + ":" + evidence.taskID + ":" + evidence.timestamp)
+	return ed25519.Verify(publicKey, payload, evidence.signature)
+}
+
+// agentIdentitySentHeaders keeps the headers of the latest dial made for one
+// request, so a dial-time task failure can be recovered for the owner that
+// signed that dial.
+type agentIdentitySentHeaders struct {
+	mu      sync.Mutex
+	headers http.Header
+}
+
+func (h *agentIdentitySentHeaders) record(headers http.Header) http.Header {
+	if h != nil {
+		h.mu.Lock()
+		h.headers = cloneHeader(headers)
+		h.mu.Unlock()
+	}
+	return headers
+}
+
+func (h *agentIdentitySentHeaders) snapshot() http.Header {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return cloneHeader(h.headers)
+}
 
 // agentIdentityTaskOwner names the subscription and runtime a task is bound to.
 func agentIdentityTaskOwner(account *Account) string {
@@ -514,11 +649,29 @@ func (s *OpenAIGatewayService) refreshOpenAIAgentIdentityHeaders(ctx context.Con
 	return refreshed, nil
 }
 
+// recoverAgentIdentityTask recovers the task of a caller-held credential
+// snapshot. A shadow has no such snapshot; use
+// recoverAgentIdentityTaskForRequest with the headers that were sent.
 func (s *OpenAIGatewayService) recoverAgentIdentityTask(ctx context.Context, account *Account, expectedTaskID string) error {
 	if account != nil && account.IsShadow() {
-		if resolved, err := resolveCredentialAccount(ctx, s.accountRepo, account); err == nil && resolved != nil && strings.TrimSpace(expectedTaskID) == "" {
-			expectedTaskID = strings.TrimSpace(resolved.GetCredential("task_id"))
-		}
+		return errAgentIdentityShadowRecoveryUnverified
+	}
+	return s.ensureAgentIdentityTask(ctx, account, expectedTaskID)
+}
+
+// recoverAgentIdentityTaskForRequest recovers the task that signed the failed
+// request carrying sent. For a shadow the parent must still be the signing
+// owner and able to lend credentials; otherwise the request is not resent.
+func (s *OpenAIGatewayService) recoverAgentIdentityTaskForRequest(ctx context.Context, account *Account, sent http.Header) error {
+	if s == nil {
+		return errors.New("openai gateway service is nil")
+	}
+	if account != nil && account.IsShadow() {
+		return ensureAgentIdentityTaskWithEvidence(ctx, s.accountRepo, s, &s.agentIdentityTaskMu, account, "", agentIdentitySigningEvidenceFromHeaders(sent))
+	}
+	expectedTaskID := ""
+	if account != nil {
+		expectedTaskID = account.GetCredential("task_id")
 	}
 	return s.ensureAgentIdentityTask(ctx, account, expectedTaskID)
 }

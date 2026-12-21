@@ -968,12 +968,17 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
+	dialHeaders := &agentIdentitySentHeaders{}
 	baseAcquireReq := openAIWSAcquireRequest{
 		Account: account,
 		WSURL:   wsURL,
 		Headers: wsHeaders,
 		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
-			return s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
+			refreshed, refreshErr := s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
+			if refreshErr != nil {
+				return nil, refreshErr
+			}
+			return dialHeaders.record(refreshed), nil
 		},
 		ProxyURL: func() string {
 			if account.ProxyID != nil && account.Proxy != nil {
@@ -1053,7 +1058,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		var dialErr *openAIWSDialError
 		if acquireErr != nil && s.isAgentIdentityAccount(ctx, account) && errors.As(acquireErr, &dialErr) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !agentTaskRecoveryTried {
 			agentTaskRecoveryTried = true
-			if recoveryErr := s.recoverAgentIdentityTask(ctx, account, account.GetCredential("task_id")); recoveryErr != nil {
+			if recoveryErr := s.recoverAgentIdentityTaskForRequest(ctx, account, dialHeaders.snapshot()); recoveryErr != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", recoveryErr)
 			}
 			return acquireTurnLease(turn, preferred, forcePreferredConn, forceNewConn)

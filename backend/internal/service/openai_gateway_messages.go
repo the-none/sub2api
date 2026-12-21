@@ -460,11 +460,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// (such as max_output_tokens on legacy upstreams); strip and retry boundedly.
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, responsesBody)
 	var resp *http.Response
+	var sentHeaders http.Header
 	for attempt := 0; ; attempt++ {
 		upstreamReq, buildErr := buildMessagesUpstreamReq(responsesBody)
 		if buildErr != nil {
 			return nil, buildErr
 		}
+		sentHeaders = upstreamReq.Header
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
@@ -529,8 +531,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
-			expectedTaskID := account.GetCredential("task_id")
-			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
+			if err := s.recoverAgentIdentityTaskForRequest(ctx, account, sentHeaders); err != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 			}
 			return s.ForwardAsAnthropic(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel)

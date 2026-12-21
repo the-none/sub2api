@@ -418,6 +418,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		upstreamMsg       string
 		completeErrorBody bool
 		errBodyRead       bool
+		sentHeaders       http.Header
 	)
 	defer func() {
 		cancelUpstream()
@@ -437,6 +438,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			attemptCancel()
 			return nil, fmt.Errorf("build upstream request: %w", buildErr)
 		}
+		sentHeaders = upstreamReq.Header
 
 		if promptCacheKey != "" {
 			apiKeyID := getAPIKeyIDFromContext(c)
@@ -486,8 +488,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			respBody, upstreamMsg, completeErrorBody = s.readOpenAIUpstreamErrorWithCompleteness(resp)
 		}
 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
-			expectedTaskID := account.GetCredential("task_id")
-			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
+			if err := s.recoverAgentIdentityTaskForRequest(ctx, account, sentHeaders); err != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 			}
 			return s.forwardAsChatCompletions(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
