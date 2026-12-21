@@ -968,17 +968,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
-	dialHeaders := &agentIdentitySentHeaders{}
 	baseAcquireReq := openAIWSAcquireRequest{
 		Account: account,
 		WSURL:   wsURL,
 		Headers: wsHeaders,
 		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
-			refreshed, refreshErr := s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
-			if refreshErr != nil {
-				return nil, refreshErr
-			}
-			return dialHeaders.record(refreshed), nil
+			return s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
 		},
 		ProxyURL: func() string {
 			if account.ProxyID != nil && account.Proxy != nil {
@@ -1044,6 +1039,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	agentTaskRecoveryTried := false
+	// leaseCtx carries the signer a task recovery verified into later dials of
+	// this session (see withAgentIdentityShadowSigner).
+	leaseCtx := ctx
 	var acquireTurnLease func(int, string, bool, bool) (*openAIWSConnLease, error)
 	acquireTurnLease = func(turn int, preferred string, forcePreferredConn bool, forceNewConn bool) (*openAIWSConnLease, error) {
 		req := cloneOpenAIWSAcquireRequest(baseAcquireReq)
@@ -1052,16 +1050,19 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// dedicated 模式下每次获取均新建连接，避免跨会话复用残留上下文；
 		// 上游读写失败后的重试同样新建，避免再拿到同批陈旧的空闲连接。
 		req.ForceNewConn = dedicatedMode || forceNewConn
-		acquireCtx, acquireCancel := context.WithTimeout(ctx, acquireTimeout)
+		acquireCtx, acquireCancel := context.WithTimeout(leaseCtx, acquireTimeout)
 		lease, acquireErr := pool.Acquire(acquireCtx, req)
 		acquireCancel()
 		var dialErr *openAIWSDialError
 		if acquireErr != nil && s.isAgentIdentityAccount(ctx, account) && errors.As(acquireErr, &dialErr) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !agentTaskRecoveryTried {
 			agentTaskRecoveryTried = true
-			if recoveryErr := s.recoverAgentIdentityTaskForRequest(ctx, account, dialHeaders.snapshot()); recoveryErr != nil {
+			recoveredCtx, recoveryErr := s.recoverAgentIdentityTaskForRequest(leaseCtx, account, dialErr.requestHeaders)
+			if recoveryErr != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", recoveryErr)
 			}
-			return acquireTurnLease(turn, preferred, forcePreferredConn, forceNewConn)
+			leaseCtx = recoveredCtx
+			// Dial afresh so the retry is signed under the verified owner.
+			return acquireTurnLease(turn, preferred, forcePreferredConn, true)
 		}
 		if acquireErr != nil {
 			if isOpenAIWSSessionPreempted(ctx) {

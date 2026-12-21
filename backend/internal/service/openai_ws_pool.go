@@ -48,6 +48,9 @@ type openAIWSDialError struct {
 	ResponseHeaders http.Header
 	ResponseBody    []byte
 	Err             error
+	// requestHeaders are the headers this dial sent. They identify the Agent
+	// Identity signer of the failed dial and are never logged.
+	requestHeaders http.Header
 }
 
 func (e *openAIWSDialError) Error() string {
@@ -2147,6 +2150,7 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 			ResponseHeaders: cloneHeader(handshakeHeaders),
 			ResponseBody:    responseBody,
 			Err:             err,
+			requestHeaders:  cloneHeader(headers),
 		}
 	}
 	if conn == nil {

@@ -180,6 +180,13 @@ func TestShadowAgentTaskRecoveryFollowsSigningOwner(t *testing.T) {
 	}
 }
 
+// Raw lowercase header keys, as WS header maps may carry them (variables keep
+// staticcheck from canonicalizing them away).
+var (
+	rawAuthorizationHeader = "authorization"
+	rawAccountHeader       = "chatgpt-account-id"
+)
+
 func TestShadowAgentTaskRecoveryEvidenceBoundaries(t *testing.T) {
 	key, pk := newTestAgentIdentityKey(t)
 	_, otherPK := newTestAgentIdentityKey(t)
@@ -197,7 +204,7 @@ func TestShadowAgentTaskRecoveryEvidenceBoundaries(t *testing.T) {
 		assertion, err := buildAgentAssertion(signer, time.Now())
 		require.NoError(t, err)
 		// Lowercase keys, as raw WS header maps may carry them.
-		return http.Header{"authorization": {assertion}, "chatgpt-account-id": {"account-A"}}
+		return http.Header{rawAuthorizationHeader: {assertion}, rawAccountHeader: {"account-A"}}
 	}
 
 	for _, tc := range []struct {
@@ -217,12 +224,12 @@ func TestShadowAgentTaskRecoveryEvidenceBoundaries(t *testing.T) {
 			require.NoError(t, err)
 			assertion, err := buildAgentAssertion(forger, time.Now())
 			require.NoError(t, err)
-			h["authorization"] = []string{assertion}
+			h[rawAuthorizationHeader] = []string{assertion}
 			return h
 		}, wantErr: errAgentIdentityChangedDuringTaskRecovery},
 		{name: "other-subscription-header", headers: func(t *testing.T) http.Header {
 			h := signed(t)
-			h["chatgpt-account-id"] = []string{"account-B"}
+			h[rawAccountHeader] = []string{"account-B"}
 			return h
 		}, wantErr: errAgentIdentityChangedDuringTaskRecovery},
 		{name: "same-owner-disabled", mutate: func(a *Account) { a.Status = StatusDisabled }, headers: signed, wantErr: errAgentIdentityChangedDuringTaskRecovery},
@@ -239,11 +246,13 @@ func TestShadowAgentTaskRecoveryEvidenceBoundaries(t *testing.T) {
 			}
 			repo := &shadowRecoveryRepo{current: parent, shadow: shadow}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo}
-			err := svc.recoverAgentIdentityTaskForRequest(t.Context(), shadow, tc.headers(t))
+			retryCtx, err := svc.recoverAgentIdentityTaskForRequest(t.Context(), shadow, tc.headers(t))
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, retryCtx.Value(agentIdentityShadowSignerContextKey{}))
 			} else {
 				require.NoError(t, err)
+				require.NotNil(t, retryCtx.Value(agentIdentityShadowSignerContextKey{}))
 			}
 			require.Zero(t, repo.applied)
 		})
@@ -256,19 +265,57 @@ func TestShadowAgentTaskRecoveryEvidenceBoundaries(t *testing.T) {
 		require.ErrorIs(t, ensureAgentIdentityTaskForAccount(t.Context(), repo, nil, &sync.Mutex{}, shadow, "task-old"), errAgentIdentityShadowRecoveryUnverified)
 	})
 
-	t.Run("dial-headers-holder", func(t *testing.T) {
-		var nilHolder *agentIdentitySentHeaders
-		require.Nil(t, nilHolder.snapshot())
-		holder := &agentIdentitySentHeaders{}
-		require.Nil(t, holder.snapshot())
+	t.Run("retry-bound-to-verified-signer", func(t *testing.T) {
+		// Another worker already stored a new task for the same owner, so the
+		// recovery reuses it without registering.
+		refreshed := newParent()
+		refreshed.Credentials["task_id"] = "task-other"
+		repo := &shadowRecoveryRepo{current: refreshed, shadow: shadow}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo}
 		sent := signed(t)
-		require.Equal(t, sent, holder.record(sent))
-		sent["chatgpt-account-id"] = []string{"mutated"}
-		got := holder.snapshot()
-		require.Equal(t, []string{"account-A"}, got["chatgpt-account-id"])
-		evidence := agentIdentitySigningEvidenceFromHeaders(got)
+		evidence := agentIdentitySigningEvidenceFromHeaders(sent)
 		require.NotNil(t, evidence)
-		require.Equal(t, "task-old", evidence.taskID)
 		require.True(t, agentIdentityShadowParentMatches(newParent(), evidence))
+		retryCtx, err := svc.recoverAgentIdentityTaskForRequest(t.Context(), shadow, sent)
+		require.NoError(t, err)
+
+		// Same owner with a newer task: headers build.
+		_, err = svc.buildOpenAIAuthenticationHeaders(retryCtx, shadow, "")
+		require.NoError(t, err)
+		require.NoError(t, resolveAndSetOpenAIChatGPTAccountHeaders(retryCtx, repo, http.Header{}, shadow))
+		// Without the binding nothing is checked (first attempts).
+		require.NoError(t, checkAgentIdentityShadowSigner(t.Context(), shadow, &Account{}))
+		// Non-shadow accounts are never bound.
+		require.NoError(t, checkAgentIdentityShadowSigner(retryCtx, newParent(), &Account{}))
+
+		for name, mutate := range map[string]func(*Account){
+			"other-key":     func(a *Account) { a.Credentials["agent_private_key"] = otherPK },
+			"other-runtime": func(a *Account) { a.Credentials["agent_runtime_id"] = "runtime-b" },
+			"other-account": func(a *Account) { a.Credentials["chatgpt_account_id"] = "account-B" },
+			"disabled":      func(a *Account) { a.Status = StatusDisabled },
+			"not-agent":     func(a *Account) { delete(a.Credentials, "auth_mode") },
+		} {
+			t.Run(name, func(t *testing.T) {
+				parent := newParent()
+				mutate(parent)
+				repo.mu.Lock()
+				repo.current = parent
+				repo.mu.Unlock()
+				_, err := svc.buildOpenAIAuthenticationHeaders(retryCtx, shadow, "token")
+				require.ErrorIs(t, err, errAgentIdentityChangedDuringTaskRecovery)
+				_, err = svc.refreshOpenAIAgentIdentityHeaders(retryCtx, shadow, http.Header{})
+				require.ErrorIs(t, err, errAgentIdentityChangedDuringTaskRecovery)
+				require.ErrorIs(t, resolveAndSetOpenAIChatGPTAccountHeaders(retryCtx, repo, http.Header{}, shadow), errAgentIdentityChangedDuringTaskRecovery)
+			})
+		}
+	})
+
+	t.Run("recovered-error-retry-context", func(t *testing.T) {
+		var nilErr *agentIdentityTaskRecoveredError
+		require.Equal(t, t.Context(), nilErr.retryContext(t.Context()))
+		require.Equal(t, t.Context(), (&agentIdentityTaskRecoveredError{}).retryContext(t.Context()))
+		evidence := agentIdentitySigningEvidenceFromHeaders(signed(t))
+		bound := (&agentIdentityTaskRecoveredError{signer: evidence}).retryContext(t.Context())
+		require.Same(t, evidence, bound.Value(agentIdentityShadowSignerContextKey{}))
 	})
 }

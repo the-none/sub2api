@@ -1028,6 +1028,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			var taskRecoveredErr *agentIdentityTaskRecoveredError
 			if errors.As(wsErr, &taskRecoveredErr) {
+				ctx = taskRecoveredErr.retryContext(ctx)
 				continue
 			}
 
@@ -1247,9 +1248,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			upstreamCode := extractUpstreamErrorCode(respBody)
 			if !agentTaskRecoveryTried && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 				agentTaskRecoveryTried = true
-				if err := s.recoverAgentIdentityTaskForRequest(ctx, account, upstreamReq.Header); err != nil {
+				recoveredCtx, err := s.recoverAgentIdentityTaskForRequest(ctx, account, upstreamReq.Header)
+				if err != nil {
 					return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 				}
+				ctx = recoveredCtx
 				continue
 			}
 			respBody = s.redactAgentIdentitySensitiveBody(ctx, account, respBody)

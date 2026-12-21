@@ -888,8 +888,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	var upstreamConn openAIWSClientConn
 	statusCode := 0
 	var handshakeHeaders http.Header
+	// headerCtx carries the signer a task recovery verified into the redial.
+	headerCtx := ctx
 	for {
-		headers, err = s.refreshOpenAIAgentIdentityHeaders(ctx, account, headers)
+		headers, err = s.refreshOpenAIAgentIdentityHeaders(headerCtx, account, headers)
 		if err != nil {
 			return fmt.Errorf("refresh ws authentication headers: %w", err)
 		}
@@ -908,9 +910,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		dialErr := &openAIWSDialError{StatusCode: statusCode, ResponseHeaders: cloneHeader(handshakeHeaders), ResponseBody: responseBody, Err: err}
 		if s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !agentTaskRecoveryTried {
 			agentTaskRecoveryTried = true
-			if recoveryErr := s.recoverAgentIdentityTaskForRequest(ctx, account, headers); recoveryErr != nil {
+			recoveredCtx, recoveryErr := s.recoverAgentIdentityTaskForRequest(headerCtx, account, headers)
+			if recoveryErr != nil {
 				return fmt.Errorf("agent identity task recovery failed: %w", recoveryErr)
 			}
+			headerCtx = recoveredCtx
 			continue
 		}
 		logOpenAIWSV2Passthrough(

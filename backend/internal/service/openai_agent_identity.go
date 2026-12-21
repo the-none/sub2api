@@ -48,7 +48,19 @@ type agentIdentityTaskRegistrationResponse struct {
 	EncryptedTaskIDCamel string `json:"encryptedTaskId"`
 }
 
-type agentIdentityTaskRecoveredError struct{}
+// agentIdentityTaskRecoveredError asks the caller to retry after a task
+// recovery. For a shadow it carries the verified signer the retry is bound to.
+type agentIdentityTaskRecoveredError struct {
+	signer *agentIdentitySigningEvidence
+}
+
+// retryContext binds ctx to the signer verified by the recovery, if any.
+func (e *agentIdentityTaskRecoveredError) retryContext(ctx context.Context) context.Context {
+	if e == nil || e.signer == nil {
+		return ctx
+	}
+	return withAgentIdentityShadowSigner(ctx, e.signer)
+}
 
 func (e *agentIdentityTaskRecoveredError) Error() string {
 	return "agent identity task recovered"
@@ -433,30 +445,30 @@ func agentIdentityShadowParentMatches(parent *Account, evidence *agentIdentitySi
 	return ed25519.Verify(publicKey, payload, evidence.signature)
 }
 
-// agentIdentitySentHeaders keeps the headers of the latest dial made for one
-// request, so a dial-time task failure can be recovered for the owner that
-// signed that dial.
-type agentIdentitySentHeaders struct {
-	mu      sync.Mutex
-	headers http.Header
-}
+type agentIdentityShadowSignerContextKey struct{}
 
-func (h *agentIdentitySentHeaders) record(headers http.Header) http.Header {
-	if h != nil {
-		h.mu.Lock()
-		h.headers = cloneHeader(headers)
-		h.mu.Unlock()
+// withAgentIdentityShadowSigner binds the rest of a shadow request to the
+// owner whose signature a task recovery verified: every later header build
+// for that request must resolve to the same signer.
+func withAgentIdentityShadowSigner(ctx context.Context, signer *agentIdentitySigningEvidence) context.Context {
+	if ctx == nil || signer == nil {
+		return ctx
 	}
-	return headers
+	return context.WithValue(ctx, agentIdentityShadowSignerContextKey{}, signer)
 }
 
-func (h *agentIdentitySentHeaders) snapshot() http.Header {
-	if h == nil {
+// checkAgentIdentityShadowSigner refuses a header build for a shadow whose
+// request was already recovered once when the parent it resolved to is no
+// longer the verified signer or may no longer lend credentials.
+func checkAgentIdentityShadowSigner(ctx context.Context, account, parent *Account) error {
+	if ctx == nil || account == nil || !account.IsShadow() {
 		return nil
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return cloneHeader(h.headers)
+	signer, _ := ctx.Value(agentIdentityShadowSignerContextKey{}).(*agentIdentitySigningEvidence)
+	if signer == nil || agentIdentityShadowParentMatches(parent, signer) {
+		return nil
+	}
+	return errAgentIdentityChangedDuringTaskRecovery
 }
 
 // agentIdentityTaskOwner names the subscription and runtime a task is bound to.
@@ -588,6 +600,9 @@ func (s *OpenAIGatewayService) buildOpenAIAuthenticationHeaders(ctx context.Cont
 		if err != nil {
 			return nil, err
 		}
+		if err := checkAgentIdentityShadowSigner(ctx, account, resolved); err != nil {
+			return nil, err
+		}
 		credAccount = resolved
 	}
 	headers := make(http.Header)
@@ -632,6 +647,9 @@ func (s *OpenAIGatewayService) refreshOpenAIAgentIdentityHeaders(ctx context.Con
 		if err != nil {
 			return nil, err
 		}
+		if err := checkAgentIdentityShadowSigner(ctx, account, resolved); err != nil {
+			return nil, err
+		}
 		credAccount = resolved
 	}
 	if !credAccount.IsOpenAIAgentIdentity() {
@@ -662,18 +680,24 @@ func (s *OpenAIGatewayService) recoverAgentIdentityTask(ctx context.Context, acc
 // recoverAgentIdentityTaskForRequest recovers the task that signed the failed
 // request carrying sent. For a shadow the parent must still be the signing
 // owner and able to lend credentials; otherwise the request is not resent.
-func (s *OpenAIGatewayService) recoverAgentIdentityTaskForRequest(ctx context.Context, account *Account, sent http.Header) error {
+// The returned context must carry the retry: for a shadow it binds every
+// later header build of this request to the verified signer.
+func (s *OpenAIGatewayService) recoverAgentIdentityTaskForRequest(ctx context.Context, account *Account, sent http.Header) (context.Context, error) {
 	if s == nil {
-		return errors.New("openai gateway service is nil")
+		return ctx, errors.New("openai gateway service is nil")
 	}
 	if account != nil && account.IsShadow() {
-		return ensureAgentIdentityTaskWithEvidence(ctx, s.accountRepo, s, &s.agentIdentityTaskMu, account, "", agentIdentitySigningEvidenceFromHeaders(sent))
+		signer := agentIdentitySigningEvidenceFromHeaders(sent)
+		if err := ensureAgentIdentityTaskWithEvidence(ctx, s.accountRepo, s, &s.agentIdentityTaskMu, account, "", signer); err != nil {
+			return ctx, err
+		}
+		return withAgentIdentityShadowSigner(ctx, signer), nil
 	}
 	expectedTaskID := ""
 	if account != nil {
 		expectedTaskID = account.GetCredential("task_id")
 	}
-	return s.ensureAgentIdentityTask(ctx, account, expectedTaskID)
+	return ctx, s.ensureAgentIdentityTask(ctx, account, expectedTaskID)
 }
 
 func (s *OpenAIGatewayService) isAgentIdentityAccount(ctx context.Context, account *Account) bool {

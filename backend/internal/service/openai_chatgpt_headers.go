@@ -27,6 +27,9 @@ func resolveAndSetOpenAIChatGPTAccountHeaders(ctx context.Context, repo AccountR
 	if err != nil {
 		return err
 	}
+	if err := checkAgentIdentityShadowSigner(ctx, account, credAccount); err != nil {
+		return err
+	}
 	setOpenAIChatGPTAccountHeaders(headers, credAccount)
 	return nil
 }
