@@ -505,12 +505,34 @@ func (s *OpenAIQuotaService) ResetCreditTargeted(ctx context.Context, accountID 
 
 func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, creditID, redeemRequestID string, targeted bool) (*OpenAIQuotaResetResult, error) {
 	setOpenAIResetDispatched(ctx, false)
-	// Captured before guardConsumption, which attaches its own lease for the
-	// automatic and manual paths.
-	reservationDispatch := openAIResetReservationLeaseHeld(ctx, accountID)
 	ctx = WithScopedAdminAccountOperation(ctx, "openai.quota.reset")
 	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, "openai.quota.reset", false); err != nil {
 		return nil, err
+	}
+	// Shadow guard: resetting credits via a shadow account would silently
+	// operate on the parent's quota; that is surprising and unwanted. Callers
+	// must reset the parent account directly. It runs before the reservation
+	// guard and any upstream read, so a shadow never queries its parent.
+	//
+	// Fail-closed: if the account cannot be loaded (transient DB error), we
+	// must NOT fall through to prepareUpstreamCall. That function resolves a
+	// shadow to its parent and would perform a parent-level reset — exactly
+	// what this guard must prevent. Return the load error instead.
+	if s.accountRepo != nil {
+		acc, loadErr := s.accountRepo.GetByID(ctx, accountID)
+		if loadErr == nil && acc == nil {
+			loadErr = ErrAccountNotFound
+		}
+		if loadErr != nil {
+			return nil, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", loadErr)
+		}
+		if acc.IsShadow() {
+			return nil, ErrSparkShadowResetNotSupported
+		}
+	}
+	evidence, _ := ctx.Value(openAIResetUsageContextKey{}).(openAIResetUsageEvidence)
+	if evidence.accountID != accountID {
+		evidence = openAIResetUsageEvidence{}
 	}
 	if s.reservations != nil {
 		guardCtx, release, err := s.reservations.guardConsumption(ctx, accountID)
@@ -519,8 +541,7 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		}
 		defer release()
 		ctx = guardCtx
-		evidence, ok := ctx.Value(openAIResetUsageContextKey{}).(openAIResetUsageEvidence)
-		if !ok || evidence.accountID != accountID {
+		if evidence.usage == nil {
 			usage, queryErr := s.QueryUsage(ctx, accountID)
 			if queryErr != nil {
 				return nil, queryErr
@@ -529,23 +550,6 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		}
 		if !openAIResetUsageEligible(evidence.usage, time.Now()) {
 			return nil, infraerrors.Conflict("OPENAI_RESET_USAGE_TOO_LOW", "7-day usage must be strictly above 20% before resetting")
-		}
-	}
-	// Shadow guard: resetting credits via a shadow account would silently
-	// operate on the parent's quota; that is surprising and unwanted. Callers
-	// must reset the parent account directly.
-	//
-	// Fail-closed: if the account cannot be loaded (transient DB error), we
-	// must NOT fall through to prepareUpstreamCall. That function resolves a
-	// shadow to its parent and would perform a parent-level reset — exactly
-	// what this guard must prevent. Return the load error instead.
-	if s.accountRepo != nil {
-		acc, loadErr := s.accountRepo.GetByID(ctx, accountID)
-		if loadErr != nil {
-			return nil, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", loadErr)
-		}
-		if acc.IsShadow() {
-			return nil, ErrSparkShadowResetNotSupported
 		}
 	}
 
@@ -583,18 +587,27 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		if creditID != "" {
 			body["credit_id"] = creditID
 		}
-		if targeted && !reservationDispatch {
-			// Credentials and agent tasks may take time to prepare. Recheck the
-			// parent's opt-in before every automatic attempt, including retries.
-			// Reservation dispatch is exempt: due-time execution never depends on
-			// the automatic configuration, and the executor already rechecked the
-			// account under its lease.
+		// Credentials, clients and agent tasks may take time to prepare, and the
+		// administrator may change the account meanwhile. Every targeted attempt,
+		// including retries, rereads the account right before the POST. A caller
+		// with its own rules (the reservation executor: subscription, deadline and
+		// early-claim authorization) supplies them; otherwise the automatic
+		// threshold rules apply to this attempt's usage sample.
+		if check := openAIResetDispatchCheckFor(ctx, accountID); check != nil || targeted {
 			account, err := s.accountRepo.GetByID(callCtx, accountID)
-			if err != nil {
-				return nil, fmt.Errorf("recheck automatic reset configuration: %w", err)
+			if err == nil && account == nil {
+				err = ErrAccountNotFound
 			}
-			if !ResolveOpenAIAutoResetCreditConfig(account).Enabled || !account.IsActive() || !account.Schedulable {
-				return nil, infraerrors.Conflict("OPENAI_AUTO_RESET_DISABLED", "automatic credit reset is no longer enabled for this account")
+			if err != nil {
+				return nil, fmt.Errorf("recheck reset authorization: %w", err)
+			}
+			if check != nil {
+				err = check(account)
+			} else {
+				err = openAIAutoResetDispatchAuthorized(account, evidence.usage, time.Now())
+			}
+			if err != nil {
+				return nil, err
 			}
 		}
 		if !recovered && s.reservations != nil {

@@ -235,7 +235,10 @@ func TestAutoResetRechecksOptInBeforeConsumption(t *testing.T) {
 
 // Reservation dispatch runs under the executor's lease and must not depend on
 // the automatic-reset opt-in: due-time execution is the user's explicit appointment.
-func TestReservationTargetedResetSkipsAutoResetOptInRecheck(t *testing.T) {
+// A targeted attempt rereads the account right before the POST. Without a
+// caller-supplied check, the automatic rules apply (opt-in, state and the latest
+// weekly threshold against this attempt's sample); a lease alone grants nothing.
+func TestTargetedResetDispatchCheckReplacesAutomaticRecheck(t *testing.T) {
 	account := &Account{
 		ID: 204, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
 		Credentials: map[string]any{"chatgpt_account_id": "account-reserved"},
@@ -253,22 +256,37 @@ func TestReservationTargetedResetSkipsAutoResetOptInRecheck(t *testing.T) {
 	}))
 	defer srv.Close()
 	svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokens, nil), newQuotaRedirectingFactory(srv), nil)
+	usage := &OpenAIQuotaUsage{RateLimit: &OpenAIRateLimit{PrimaryWindow: &OpenAIRateLimitWindow{UsedPercent: 95, LimitWindowSeconds: 604800}}}
+	sampled := withOpenAIResetUsage(t.Context(), account.ID, usage)
+	pass := func(*Account) error { return nil }
 
-	// Without the lease, the automatic path is still rejected.
-	_, err := svc.ResetCreditTargeted(withOpenAIAutoResetContext(t.Context()), account.ID, "credit-123", "redeem-456")
-	require.Error(t, err)
+	_, err := svc.ResetCreditTargeted(sampled, account.ID, "credit-123", "redeem-456")
+	require.Equal(t, "OPENAI_AUTO_RESET_DISABLED", infraerrors.Reason(err))
+	_, err = svc.ResetCreditTargeted(context.WithValue(sampled, openAIResetReservationLeaseKey{}, openAIResetReservationLease{account.ID}), account.ID, "credit-123", "redeem-456")
+	require.Equal(t, "OPENAI_AUTO_RESET_DISABLED", infraerrors.Reason(err), "a lease alone grants nothing")
+	_, err = svc.ResetCreditTargeted(withOpenAIResetDispatchCheck(sampled, account.ID+1, pass), account.ID, "credit-123", "redeem-456")
+	require.Equal(t, "OPENAI_AUTO_RESET_DISABLED", infraerrors.Reason(err), "a check for another account does not apply")
+	_, err = svc.ResetCreditTargeted(withOpenAIResetDispatchCheck(sampled, account.ID, func(*Account) error {
+		return infraerrors.Conflict(openAIResetEarlyCancelledReason, "withdrawn")
+	}), account.ID, "credit-123", "redeem-456")
+	require.Equal(t, openAIResetEarlyCancelledReason, infraerrors.Reason(err))
 	require.Zero(t, posts.Load())
 
-	// A lease for another account does not exempt this one.
-	otherLease := context.WithValue(t.Context(), openAIResetReservationLeaseKey{}, openAIResetReservationLease{account.ID + 1})
-	_, err = svc.ResetCreditTargeted(otherLease, account.ID, "credit-123", "redeem-456")
-	require.Error(t, err)
+	account.Extra = map[string]any{OpenAIAutoResetCreditEnabledExtraKey: true, OpenAIAutoResetCredit7dThresholdExtraKey: 1.0}
+	_, err = svc.ResetCreditTargeted(sampled, account.ID, "credit-123", "redeem-456")
+	require.Equal(t, openAIAutoResetThresholdNotReachedReason, infraerrors.Reason(err))
+	require.True(t, openAIResetNotSent(err))
+	_, err = svc.ResetCreditTargeted(t.Context(), account.ID, "credit-123", "redeem-456")
+	require.Equal(t, openAIAutoResetThresholdNotReachedReason, infraerrors.Reason(err), "no sample never authorizes spending")
 	require.Zero(t, posts.Load())
 
-	leased := context.WithValue(withOpenAIAutoResetContext(t.Context()), openAIResetReservationLeaseKey{}, openAIResetReservationLease{account.ID})
-	_, err = svc.ResetCreditTargeted(leased, account.ID, "credit-123", "redeem-456")
+	_, err = svc.ResetCreditTargeted(withOpenAIResetDispatchCheck(sampled, account.ID, pass), account.ID, "credit-123", "redeem-456")
 	require.NoError(t, err)
 	require.EqualValues(t, 1, posts.Load())
+	account.Extra[OpenAIAutoResetCredit7dThresholdExtraKey] = 0.9
+	_, err = svc.ResetCreditTargeted(sampled, account.ID, "credit-123", "redeem-456")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, posts.Load())
 }
 
 func TestResetCreditTargetedSendsStableCreditAndRedeemIDs(t *testing.T) {
@@ -292,7 +310,8 @@ func TestResetCreditTargetedSendsStableCreditAndRedeemIDs(t *testing.T) {
 	svc := NewOpenAIQuotaService(repo, nil, tokenProvider, newQuotaRedirectingFactory(srv), nil)
 	reconciler := &openAIQuotaResetReconcilerRecorder{}
 	svc.SetResetReconciler(reconciler)
-	result, err := svc.ResetCreditTargeted(context.Background(), account.ID, "credit-123", "redeem-456")
+	usage := &OpenAIQuotaUsage{RateLimit: &OpenAIRateLimit{PrimaryWindow: &OpenAIRateLimitWindow{UsedPercent: 100, LimitWindowSeconds: 604800}}}
+	result, err := svc.ResetCreditTargeted(withOpenAIResetUsage(context.Background(), account.ID, usage), account.ID, "credit-123", "redeem-456")
 	require.NoError(t, err)
 	require.Equal(t, "ok", result.Code)
 	require.Equal(t, map[string]string{

@@ -197,16 +197,6 @@ func (s *OpenAIResetReservationService) lease(ctx context.Context, accountID int
 	return context.WithValue(ctx, openAIResetReservationLeaseKey{}, openAIResetReservationLease{accountID}), release, nil
 }
 
-// openAIResetReservationLeaseHeld reports whether the caller is the reservation
-// executor that already holds this account's lease.
-func openAIResetReservationLeaseHeld(ctx context.Context, accountID int64) bool {
-	if ctx == nil {
-		return false
-	}
-	held, ok := ctx.Value(openAIResetReservationLeaseKey{}).(openAIResetReservationLease)
-	return ok && held.accountID == accountID
-}
-
 // guardConsumption is used by both legacy manual and threshold reset paths.
 // An active reservation owns that subscription's next reset. The reservation
 // executor calls the quota service with its already-held lease.
@@ -756,6 +746,24 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 	if err := s.save(ctx, r); err != nil {
 		return true, err
 	}
+	// Runs in the idempotency callback and again inside the quota service on the
+	// account reread right before every POST, after credentials and headers are
+	// prepared. Due-time execution never depends on the automatic configuration
+	// or scheduling; an early claim stands only while the latest account still
+	// authorizes weekly spending at the observed usage.
+	dispatchCheck := func(current *Account) error {
+		if !isOpenAIAutoResetCreditAccount(current) || !current.IsActive() || openAIResetIdentity(current) != r.IdentityHash {
+			return infraerrors.Conflict("OPENAI_RESET_ACCOUNT_CHANGED", "account changed before redemption")
+		}
+		checkedAt := s.now()
+		if !checkedAt.Before(r.ExpiresAt.Add(-openAIResetReservationCutoff)) {
+			return infraerrors.Conflict("OPENAI_RESET_TOO_LATE", "reset deadline passed")
+		}
+		if earlyClaim && checkedAt.Before(r.ExecuteAt) && !openAIResetReservationEarlyAuthorized(current, fresh7d) {
+			return infraerrors.Conflict(openAIResetEarlyCancelledReason, "automatic weekly spending was withdrawn before the appointment")
+		}
+		return nil
+	}
 	sent := false
 	result, err := s.idempotency.Execute(ctx, IdempotencyExecuteOptions{
 		Scope: "openai_reset_reservation", ActorScope: r.IdentityHash, Method: http.MethodPost,
@@ -768,22 +776,15 @@ func (s *OpenAIResetReservationService) Process(ctx context.Context, accountID i
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		if !isOpenAIAutoResetCreditAccount(current) || !current.IsActive() || openAIResetIdentity(current) != r.IdentityHash {
-			return nil, infraerrors.Conflict("OPENAI_RESET_ACCOUNT_CHANGED", "account changed before redemption")
-		}
-		if !s.now().Before(r.ExpiresAt.Add(-openAIResetReservationCutoff)) {
-			return nil, infraerrors.Conflict("OPENAI_RESET_TOO_LATE", "reset deadline passed")
-		}
-		// Last check before dispatch: an early claim stands only while the latest
-		// account still authorizes weekly spending at the observed usage.
-		if earlyClaim && s.now().Before(r.ExecuteAt) && !openAIResetReservationEarlyAuthorized(current, fresh7d) {
-			return nil, infraerrors.Conflict(openAIResetEarlyCancelledReason, "automatic weekly spending was withdrawn before the appointment")
+		if checkErr := dispatchCheck(current); checkErr != nil {
+			return nil, checkErr
 		}
 		if deadline, ok := execCtx.Deadline(); ok && time.Until(deadline) < openaiQuotaUpstreamTimeout+5*time.Second {
 			return nil, infraerrors.Conflict("OPENAI_RESET_RETRY_LATER", "insufficient time to start redemption")
 		}
 		sent = true
 		dispatchCtx := withOpenAIResetDispatchTracker(withOpenAIResetUsage(execCtx, accountID, usage), &sent)
+		dispatchCtx = withOpenAIResetDispatchCheck(dispatchCtx, accountID, dispatchCheck)
 		reset, resetErr := s.quota.ResetCreditTargeted(dispatchCtx, accountID, candidate.ID, uuid.NewSHA1(uuid.NameSpaceURL, []byte(key)).String())
 		if resetErr != nil {
 			if openAIResetNotSent(resetErr) {

@@ -31,9 +31,15 @@ func openAIResetReservationEarlyAuthorized(account *Account, utilization7d float
 	return config.WeeklyTriggerEnabled() && openAIResetWeeklyThresholdReached(utilization7d, config.Threshold7d)
 }
 
+// openAIAutoResetThresholdNotReachedReason marks an automatic threshold attempt
+// withdrawn before dispatch because the latest weekly trigger no longer
+// authorizes spending at the observed overall-7d usage.
+const openAIAutoResetThresholdNotReachedReason = "OPENAI_AUTO_RESET_THRESHOLD_NOT_REACHED"
+
 func openAIResetNotSent(err error) bool {
 	switch infraerrors.Reason(err) {
-	case "OPENAI_RESET_COOLDOWN", "OPENAI_RESET_USAGE_TOO_LOW", "OPENAI_RESET_LOCK_UNAVAILABLE", "OPENAI_RESET_BUSY", "OPENAI_RESET_RESERVED", openAIResetEarlyCancelledReason:
+	case "OPENAI_RESET_COOLDOWN", "OPENAI_RESET_USAGE_TOO_LOW", "OPENAI_RESET_LOCK_UNAVAILABLE", "OPENAI_RESET_BUSY", "OPENAI_RESET_RESERVED",
+		openAIResetEarlyCancelledReason, openAIAutoResetThresholdNotReachedReason:
 		return true
 	}
 	return false
@@ -131,6 +137,47 @@ func maybeRecoverOpenAIQuotaBlocks(ctx context.Context, observed *Account, recov
 	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	return narrow.ClearObservedOpenAIQuotaRateLimit(recoveryCtx, observed)
+}
+
+// openAIAutoResetDispatchAuthorized is the automatic threshold path's last check
+// before every POST (including retries). It rereads the latest configuration and
+// requires the authoritative usage sample of this attempt to still reach it.
+func openAIAutoResetDispatchAuthorized(account *Account, usage *OpenAIQuotaUsage, now time.Time) error {
+	config := ResolveOpenAIAutoResetCreditConfig(account)
+	if !config.Enabled || !account.IsActive() || !account.Schedulable {
+		return infraerrors.Conflict("OPENAI_AUTO_RESET_DISABLED", "automatic credit reset is no longer enabled for this account")
+	}
+	// A missing sample reads as 0%, which never reaches the threshold.
+	utilization7d := readOpenAIQuotaUsedPercent(buildOpenAIAutoResetUsageUpdates(usage, now), "7d") / 100
+	if !config.WeeklyTriggerEnabled() || !openAIResetWeeklyThresholdReached(utilization7d, config.Threshold7d) {
+		return infraerrors.Conflict(openAIAutoResetThresholdNotReachedReason, "the latest weekly threshold is not reached; no reset was performed")
+	}
+	return nil
+}
+
+type openAIResetDispatchCheckKey struct{}
+
+type openAIResetDispatchCheck struct {
+	accountID int64
+	check     func(*Account) error
+}
+
+// withOpenAIResetDispatchCheck lets a caller with its own authorization rules
+// (the reservation executor) replace the automatic threshold check that runs
+// against the freshly reread account right before every POST.
+func withOpenAIResetDispatchCheck(ctx context.Context, accountID int64, check func(*Account) error) context.Context {
+	return context.WithValue(ctx, openAIResetDispatchCheckKey{}, openAIResetDispatchCheck{accountID, check})
+}
+
+func openAIResetDispatchCheckFor(ctx context.Context, accountID int64) func(*Account) error {
+	if ctx == nil {
+		return nil
+	}
+	held, ok := ctx.Value(openAIResetDispatchCheckKey{}).(openAIResetDispatchCheck)
+	if !ok || held.accountID != accountID {
+		return nil
+	}
+	return held.check
 }
 
 func openAIResetNoopError() error {

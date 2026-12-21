@@ -142,7 +142,7 @@ func TestResetReservationLeadPolicy(t *testing.T) {
 func TestResetCreditPolicySharedAcrossAliasesAndManualTargetedPaths(t *testing.T) {
 	account := &Account{ID: 100, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
 		Credentials: map[string]any{"chatgpt_account_id": "shared-subscription"},
-		Extra:       map[string]any{OpenAIAutoResetCreditEnabledExtraKey: true}}
+		Extra:       map[string]any{OpenAIAutoResetCreditEnabledExtraKey: true, OpenAIAutoResetCredit7dThresholdExtraKey: 0.3}}
 	alias := *account
 	alias.ID = 101
 	repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{100: account, 101: &alias}}
@@ -417,21 +417,22 @@ func TestResetReservationNeverRedeemsAtOrAfterTargetDeadline(t *testing.T) {
 	}
 }
 
-type resetLeaseCaptureQuota struct {
+type resetDispatchCheckCaptureQuota struct {
 	*autoResetTestQuota
-	leaseHeld []bool
+	checks []func(*Account) error
 }
 
-func (q *resetLeaseCaptureQuota) ResetCreditTargeted(ctx context.Context, accountID int64, creditID, redeemRequestID string) (*OpenAIQuotaResetResult, error) {
-	q.leaseHeld = append(q.leaseHeld, openAIResetReservationLeaseHeld(ctx, accountID))
+func (q *resetDispatchCheckCaptureQuota) ResetCreditTargeted(ctx context.Context, accountID int64, creditID, redeemRequestID string) (*OpenAIQuotaResetResult, error) {
+	q.checks = append(q.checks, openAIResetDispatchCheckFor(ctx, accountID))
 	return q.autoResetTestQuota.ResetCreditTargeted(ctx, accountID, creditID, redeemRequestID)
 }
 
-// The quota service exempts reservation dispatch from the automatic-reset opt-in
-// recheck only when the executor's lease reaches ResetCreditTargeted.
-func TestResetReservationDispatchCarriesLeaseForOptInExemption(t *testing.T) {
-	s, _, _, quota := reservationFixture(t)
-	capture := &resetLeaseCaptureQuota{autoResetTestQuota: quota}
+// Reservation dispatch hands its own rules to the quota service's final pre-POST
+// recheck: due-time execution ignores the automatic opt-in and scheduling, but
+// never a changed subscription or a deactivated account.
+func TestResetReservationDispatchCarriesItsOwnFinalCheck(t *testing.T) {
+	s, _, accounts, quota := reservationFixture(t)
+	capture := &resetDispatchCheckCaptureQuota{autoResetTestQuota: quota}
 	s.quota = capture
 	ctx := context.Background()
 	view, err := s.Create(ctx, 12, 20)
@@ -439,5 +440,17 @@ func TestResetReservationDispatchCarriesLeaseForOptInExemption(t *testing.T) {
 	s.now = func() time.Time { return view.ExecuteAt }
 	_, err = s.Process(ctx, 12)
 	require.NoError(t, err)
-	require.Equal(t, []bool{true}, capture.leaseHeld)
+	require.Len(t, capture.checks, 1)
+	check := capture.checks[0]
+	require.NotNil(t, check)
+
+	current := *accounts.account
+	current.Schedulable = false
+	current.Extra = map[string]any{OpenAIAutoResetCreditEnabledExtraKey: false}
+	require.NoError(t, check(&current), "due-time execution does not depend on the automatic configuration")
+	current.Status = StatusDisabled
+	require.Equal(t, "OPENAI_RESET_ACCOUNT_CHANGED", infraerrors.Reason(check(&current)))
+	current.Status = StatusActive
+	current.Credentials = map[string]any{"chatgpt_account_id": "another-subscription"}
+	require.Equal(t, "OPENAI_RESET_ACCOUNT_CHANGED", infraerrors.Reason(check(&current)))
 }
