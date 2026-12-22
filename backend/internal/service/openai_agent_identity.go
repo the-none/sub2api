@@ -702,7 +702,7 @@ func (s *OpenAIGatewayService) openAIWSCredentialIdentity(ctx context.Context, a
 		return "", "", errAgentIdentityChangedDuringTaskRecovery
 	}
 	if !credAccount.IsOpenAIAgentIdentity() {
-		owner := openAIWSCredentialOwner(credAccount.ID, s.openAIWSBearerCredentialKey(ctx, credAccount, headers))
+		owner := openAIWSCredentialOwner(credAccount.ID, openAIWSBearerCredentialKey(headers))
 		return openAIWSCredentialIdentityFromHeaders(headers), owner, nil
 	}
 	runtimeID := strings.TrimSpace(credAccount.GetCredential("agent_runtime_id"))
@@ -713,40 +713,19 @@ func (s *OpenAIGatewayService) openAIWSCredentialIdentity(ctx context.Context, a
 	return openAIWSCredentialIdentity(subscription, credential), openAIWSCredentialOwner(credAccount.ID, credential), nil
 }
 
-// openAIWSBearerCredentialKey names the credential behind the bearer token of
-// headers. A refreshing OAuth credential is named by its stable upstream
-// identity (subscription, user, organization) so connections survive an
-// access-token refresh, but only when the token is the current token of
-// that very snapshot; otherwise, and for static credentials (API keys,
-// setup tokens), the token itself is named by an irreversible digest.
-func (s *OpenAIGatewayService) openAIWSBearerCredentialKey(ctx context.Context, credAccount *Account, headers http.Header) string {
+// openAIWSBearerCredentialKey names the bearer credential that is actually
+// sent in headers by an irreversible digest of the token. It is derived only
+// from the outbound headers: re-reading the account or the token cache here
+// could disagree with what is dialed (snapshot and cache updated at different
+// times) and could have side effects (refresh, error marking). A refreshed or
+// replaced token therefore gets a new connection; idle connections of the old
+// token are retired by the pool.
+func openAIWSBearerCredentialKey(headers http.Header) string {
 	token := openAIWSBearerToken(headers)
 	if token == "" {
 		return "none"
 	}
-	digest := "token:" + openAIWSCredentialDigest(token)
-	if credAccount == nil || credAccount.Type != AccountTypeOAuth || !credAccount.IsOpenAIOAuthLike() {
-		return digest
-	}
-	stable := openAIOAuthStableIdentity(credAccount)
-	if stable == "" {
-		return digest
-	}
-	current, _, err := s.GetAccessToken(ctx, credAccount)
-	if err != nil || current != token {
-		return digest
-	}
-	return stable
-}
-
-func openAIOAuthStableIdentity(account *Account) string {
-	subscription := strings.TrimSpace(account.GetChatGPTAccountID())
-	user := strings.TrimSpace(account.GetCredential("chatgpt_user_id"))
-	organization := strings.TrimSpace(account.GetCredential("organization_id"))
-	if subscription == "" && user == "" && organization == "" {
-		return ""
-	}
-	return "oauth:" + openAIWSCredentialDigest(subscription+"\x00"+user+"\x00"+organization)
+	return "token:" + openAIWSCredentialDigest(token)
 }
 
 func openAIWSCredentialOwner(accountID int64, credential string) string {

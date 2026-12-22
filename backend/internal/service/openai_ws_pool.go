@@ -2189,6 +2189,12 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 		_ = conn.Close()
 		return nil, errOpenAIWSCredentialIdentityChanged
 	}
+	if openAIWSOwnerNamesBearer(req) && openAIWSBearerCredentialKey(headers) != openAIWSBearerCredentialKey(req.Headers) {
+		// The owner names the requested bearer token; the factory dialed
+		// another one, so the connection would be pooled under a wrong owner.
+		_ = conn.Close()
+		return nil, errOpenAIWSCredentialIdentityChanged
+	}
 	recordOpenAIWSUpstreamMessageLimit(req.Account.ID, handshakeHeaders)
 	id := p.nextConnID(req.Account.ID)
 	pooledConn := newOpenAIWSConn(id, req.Account.ID, conn, handshakeHeaders)
@@ -2399,6 +2405,15 @@ func openAIWSCredentialOwnerBinding(req openAIWSAcquireRequest) string {
 		return ""
 	}
 	return owner + ";target=" + openAIWSCredentialDigest(stringsTrim(req.WSURL))
+}
+
+// openAIWSOwnerNamesBearer reports whether req.CredentialOwner names the
+// bearer token of req.Headers (non-agent credentials), as opposed to an agent
+// runtime whose assertion is re-signed on every dial.
+func openAIWSOwnerNamesBearer(req openAIWSAcquireRequest) bool {
+	owner := strings.TrimSpace(req.CredentialOwner)
+	key := openAIWSBearerCredentialKey(req.Headers)
+	return owner != "" && key != "none" && strings.HasSuffix(owner, ";"+key)
 }
 
 func openAIWSExpectedCredentialIdentity(req openAIWSAcquireRequest) string {

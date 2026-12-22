@@ -217,11 +217,13 @@ func TestOpenAIWSIngressBindsConnToCredentialOwnerAndTarget(t *testing.T) {
 			require.NotEmpty(t, d.conns)
 			t.Logf("mode=%s dials=%v urls=%v firstReceivedSecond=%t err=%v", mode, d.owners, d.urls, d.conns[0].received(marker), err)
 			require.NoError(t, err)
+			// Every credential change, including a refresh of the same
+			// identity, is dialed again: the owner names the outbound token.
+			require.False(t, d.conns[0].received(marker))
 			if refresh {
-				require.True(t, d.conns[0].received(marker))
+				require.Equal(t, []string{"B", "B-renewed"}, d.owners)
 				return
 			}
-			require.False(t, d.conns[0].received(marker))
 			if mode == "key-url-only" {
 				require.Len(t, d.urls, 2)
 				require.Contains(t, d.urls[0], "b.example.com")
@@ -233,13 +235,22 @@ func TestOpenAIWSIngressBindsConnToCredentialOwnerAndTarget(t *testing.T) {
 	}
 }
 
-func TestOpenAIWSBearerCredentialKeyFollowsStableIdentity(t *testing.T) {
-	svc := &OpenAIGatewayService{}
+func TestOpenAIWSBearerCredentialKeyNamesOutboundToken(t *testing.T) {
 	bearer := func(token string) http.Header {
 		h := http.Header{}
 		h.Set("Authorization", "Bearer "+token)
 		return h
 	}
+	keyB := openAIWSBearerCredentialKey(bearer("tok-B"))
+	require.True(t, strings.HasPrefix(keyB, "token:"), keyB)
+	require.NotContains(t, keyB, "tok-B")
+	require.Equal(t, keyB, openAIWSBearerCredentialKey(bearer("tok-B")))
+	require.NotEqual(t, keyB, openAIWSBearerCredentialKey(bearer("tok-B2")), "refreshed or replaced token")
+	require.Equal(t, "none", openAIWSBearerCredentialKey(http.Header{}))
+
+	// The owner of a non-agent credential depends only on the account row and
+	// the outbound headers, never on a second token lookup.
+	svc := &OpenAIGatewayService{}
 	oauth := func(token string, creds map[string]any) *Account {
 		merged := map[string]any{"access_token": token}
 		for k, v := range creds {
@@ -247,34 +258,15 @@ func TestOpenAIWSBearerCredentialKeyFollowsStableIdentity(t *testing.T) {
 		}
 		return &Account{ID: 23, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Credentials: merged}
 	}
-	ctx := t.Context()
 	subB := map[string]any{"chatgpt_account_id": "B", "chatgpt_user_id": "user-B"}
-
-	stable := svc.openAIWSBearerCredentialKey(ctx, oauth("tok-1", subB), bearer("tok-1"))
-	require.True(t, strings.HasPrefix(stable, "oauth:"), stable)
-	require.Equal(t, stable, svc.openAIWSBearerCredentialKey(ctx, oauth("tok-2", subB), bearer("tok-2")), "refresh keeps the identity")
-	require.NotEqual(t, stable, svc.openAIWSBearerCredentialKey(ctx, oauth("tok-1", map[string]any{"chatgpt_account_id": "B", "chatgpt_user_id": "user-A"}), bearer("tok-1")), "another user")
-	require.NotEqual(t, stable, svc.openAIWSBearerCredentialKey(ctx, oauth("tok-1", map[string]any{"organization_id": "org-B"}), bearer("tok-1")), "another subscription")
-
-	// The token in the headers is not the snapshot's current token: name the
-	// token itself instead of trusting the snapshot's identity.
-	raced := svc.openAIWSBearerCredentialKey(ctx, oauth("tok-A", subB), bearer("tok-B"))
-	require.True(t, strings.HasPrefix(raced, "token:"), raced)
-	require.NotContains(t, raced, "tok-B")
-
-	// No stable upstream identity: the token digest is used.
-	bare := svc.openAIWSBearerCredentialKey(ctx, oauth("tok-1", nil), bearer("tok-1"))
-	require.True(t, strings.HasPrefix(bare, "token:"), bare)
-
-	// Static credentials are named by their digest.
-	key := func(apiKey string) *Account {
-		return &Account{ID: 23, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Credentials: map[string]any{"api_key": apiKey}}
-	}
-	keyB := svc.openAIWSBearerCredentialKey(ctx, key("sk-B"), bearer("sk-B"))
-	require.True(t, strings.HasPrefix(keyB, "token:"), keyB)
-	require.NotContains(t, keyB, "sk-B")
-	require.NotEqual(t, keyB, svc.openAIWSBearerCredentialKey(ctx, key("sk-A"), bearer("sk-A")))
-	require.Equal(t, "none", svc.openAIWSBearerCredentialKey(ctx, key("sk-B"), http.Header{}))
+	h := bearer("tok-B")
+	h.Set("chatgpt-account-id", "B")
+	_, ownerSnapshotStale, err := svc.openAIWSCredentialIdentity(t.Context(), oauth("tok-A", subB), h)
+	require.NoError(t, err)
+	_, ownerSnapshotFresh, err := svc.openAIWSCredentialIdentity(t.Context(), oauth("tok-B", subB), h)
+	require.NoError(t, err)
+	require.Equal(t, "account=23;"+keyB, ownerSnapshotStale)
+	require.Equal(t, ownerSnapshotStale, ownerSnapshotFresh)
 
 	// The pool binds the owner to the dial target.
 	req := openAIWSAcquireRequest{CredentialOwner: "account=23;" + keyB, WSURL: "wss://b.example.com/v1/responses"}
@@ -282,4 +274,43 @@ func TestOpenAIWSBearerCredentialKeyFollowsStableIdentity(t *testing.T) {
 	other.WSURL = "wss://a.example.com/v1/responses"
 	require.NotEqual(t, openAIWSCredentialOwnerBinding(req), openAIWSCredentialOwnerBinding(other))
 	require.Empty(t, openAIWSCredentialOwnerBinding(openAIWSAcquireRequest{WSURL: req.WSURL}))
+}
+
+func TestOpenAIWSDialRefusesFactoryBearerOtherThanOwner(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
+	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 2
+	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
+	d := &wsIdentityIngressDialer{}
+	pool := newOpenAIWSConnPool(cfg)
+	defer pool.Close()
+	pool.setClientDialerForTest(d)
+	account := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 2}
+	base := http.Header{}
+	base.Set("chatgpt-account-id", "A")
+	base.Set("Authorization", "Bearer token-A")
+	req := openAIWSAcquireRequest{Account: account, WSURL: "wss://example.invalid/ws", Headers: base,
+		CredentialOwner: openAIWSCredentialOwner(account.ID, openAIWSBearerCredentialKey(base)),
+		HeadersFactory: func(_ context.Context, h http.Header) (http.Header, error) {
+			h = h.Clone()
+			h.Set("Authorization", "Bearer token-A2")
+			return h, nil
+		}}
+	_, err := pool.Acquire(t.Context(), req)
+	require.ErrorIs(t, err, errOpenAIWSCredentialIdentityChanged)
+	ap, ok := pool.getAccountPool(account.ID)
+	require.True(t, ok)
+	ap.mu.Lock()
+	require.Empty(t, ap.conns)
+	ap.mu.Unlock()
+
+	// A factory that keeps the requested bearer dials and pools normally.
+	req.HeadersFactory = func(_ context.Context, h http.Header) (http.Header, error) { return h, nil }
+	lease, err := pool.Acquire(t.Context(), req)
+	require.NoError(t, err)
+	lease.Release()
+	reused, err := pool.Acquire(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, lease.ConnID(), reused.ConnID())
+	reused.Release()
 }
