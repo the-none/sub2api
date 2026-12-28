@@ -730,6 +730,16 @@ func TestCodexWeeklyResetWaitsForAuthorityAcrossAlternatingHeaders(t *testing.T)
 	require.Equal(t, UsageAlertEventTriggered, <-events)
 	require.Equal(t, UsageAlertEventTriggered, <-events)
 
+	// Under load the Usage API itself can lag the headers by several points.
+	// A dip at the same future horizon must not mint a new reset event.
+	for i := 0; i < 3; i++ {
+		observe(UsageAlertSourceOpenAICodexHeaders, 91.5, oldReset)
+		observe(UsageAlertSourceOpenAICodexUsageAPI, 90, oldReset.Add(time.Minute))
+		observe(UsageAlertSourceOpenAICodexHeaders, 92, oldReset)
+	}
+	require.Len(t, events, 0)
+	require.Zero(t, refresh.calls)
+
 	// The projected boundary is still days away. Old and new responses overlap.
 	for i := 0; i < 3; i++ {
 		observe(UsageAlertSourceOpenAICodexHeaders, 0, newReset)
@@ -741,6 +751,7 @@ func TestCodexWeeklyResetWaitsForAuthorityAcrossAlternatingHeaders(t *testing.T)
 	require.True(t, refresh.force)
 	observe(UsageAlertSourceOpenAICodexUsageAPI, 1, newReset)
 	observe(UsageAlertSourceOpenAICodexHeaders, 92, oldReset)
+	observe(UsageAlertSourceOpenAICodexUsageAPI, 92, oldReset)
 	observe(UsageAlertSourceOpenAICodexUsageAPI, 1, newReset)
 	require.Len(t, events, 1)
 	require.Equal(t, UsageAlertEventReset, <-events)

@@ -1919,6 +1919,14 @@ func prepareCodex7dWindow(previous, current UsageAlertWindowSnapshot, source str
 	if usageAlertWindowSampleIsOlder(previous, current) {
 		return UsageAlertWindowSnapshot{}, false, false
 	}
+	// Even a Usage API request started before rollover can finish afterwards.
+	// A late response must not move the anchored cycle back to the old horizon.
+	boundary := current.BoundaryAt
+	if !previous.AwaitingOfficialReset && boundary != nil && current.ResetAt != nil &&
+		current.ResetAt.Before(boundary.Add(-codex7dResetDriftWindow)) {
+		return UsageAlertWindowSnapshot{}, false, true
+	}
+	boundaryDue := boundary != nil && !sampledAt.Before(*boundary)
 	if source == UsageAlertSourceOpenAICodexUsageAPI {
 		if current.ResetAt == nil || !current.ResetAt.After(sampledAt) {
 			return UsageAlertWindowSnapshot{}, false, true
@@ -1931,6 +1939,11 @@ func prepareCodex7dWindow(previous, current UsageAlertWindowSnapshot, source str
 			if anchor == nil || codex7dResetTimesWithinWindow(anchor, current.ResetAt, codex7dResetDriftWindow) {
 				return reconcileCodex7dAuthority(current), true, false
 			}
+		} else if !boundaryDue && current.UsedPercent < previous.UsedPercent &&
+			codex7dResetTimesWithinWindow(boundary, current.ResetAt, codex7dResetDriftWindow) {
+			// Headers can run ahead of the Usage API. Within the same future
+			// window, retain the higher reading until the API catches up.
+			return UsageAlertWindowSnapshot{}, false, false
 		}
 		if codex7dUsageRolledBack(previous, current) {
 			return advanceCodex7dGeneration(previous, current), true, false
@@ -1938,8 +1951,7 @@ func prepareCodex7dWindow(previous, current UsageAlertWindowSnapshot, source str
 		return reconcileCodex7dAuthority(current), true, false
 	}
 
-	boundaryDue := current.BoundaryAt != nil && !sampledAt.Before(*current.BoundaryAt)
-	if boundaryDue {
+	if boundaryDue || (boundary != nil && current.ResetAt == nil) {
 		return UsageAlertWindowSnapshot{}, false, true
 	}
 
@@ -1960,12 +1972,7 @@ func prepareCodex7dWindow(previous, current UsageAlertWindowSnapshot, source str
 	// old response, even though the weekly generation has not changed.
 	if (source == UsageAlertSourceOpenAICodexHeaders || source == UsageAlertSourceOpenAICodexProbe) &&
 		current.UsedPercent < previous.UsedPercent {
-		return UsageAlertWindowSnapshot{}, false, true
-	}
-	// A late response from the old window may still have a future reset time.
-	// Compare with the anchored boundary, not the last drifting header.
-	if current.BoundaryAt != nil && (current.ResetAt == nil || current.ResetAt.Before(current.BoundaryAt.Add(-codex7dResetDriftWindow))) {
-		return UsageAlertWindowSnapshot{}, false, true
+		return UsageAlertWindowSnapshot{}, false, codex7dUsageRolledBack(previous, current)
 	}
 	if current.ResetAt != nil && !current.ResetAt.After(sampledAt) {
 		return UsageAlertWindowSnapshot{}, false, false
@@ -1997,9 +2004,8 @@ func codex7dOfficialResetAnchor(window UsageAlertWindowSnapshot) *time.Time {
 // traffic only reach the Usage API once per cycle, at the boundary refresh, so
 // an authority-only baseline would go a full week stale and end up comparing one
 // post-reset reading against the next — a difference of roughly zero that never
-// clears the threshold. Headers track usage as it accrues, and a header running
-// slightly ahead of the authority at most costs one spurious generation bump,
-// which re-arms alerting; a missed bump silently disables it.
+// clears the threshold. Keep the latest accepted reading as the baseline,
+// after filtering stale responses and same-window lag.
 func codex7dUsageRolledBack(previous, current UsageAlertWindowSnapshot) bool {
 	return previous.UsedPercent-current.UsedPercent > codex7dUsageRollbackPoints
 }
