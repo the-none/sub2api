@@ -1919,22 +1919,19 @@ func prepareCodex7dWindow(previous, current UsageAlertWindowSnapshot, source str
 	if usageAlertWindowSampleIsOlder(previous, current) {
 		return UsageAlertWindowSnapshot{}, false, false
 	}
-	if previous.AwaitingOfficialReset && source == UsageAlertSourceOpenAICodexUsageAPI {
+	if source == UsageAlertSourceOpenAICodexUsageAPI {
 		if current.ResetAt == nil || !current.ResetAt.After(sampledAt) {
 			return UsageAlertWindowSnapshot{}, false, true
 		}
-		anchor := codex7dOfficialResetAnchor(previous)
-		if anchor != nil && current.ResetAt.Before(anchor.Add(-codex7dResetDriftWindow)) {
-			return UsageAlertWindowSnapshot{}, false, true
+		if previous.AwaitingOfficialReset {
+			anchor := codex7dOfficialResetAnchor(previous)
+			if anchor != nil && current.ResetAt.Before(anchor.Add(-codex7dResetDriftWindow)) {
+				return UsageAlertWindowSnapshot{}, false, true
+			}
+			if anchor == nil || codex7dResetTimesWithinWindow(anchor, current.ResetAt, codex7dResetDriftWindow) {
+				return reconcileCodex7dAuthority(current), true, false
+			}
 		}
-		if anchor != nil && !codex7dResetTimesWithinWindow(anchor, current.ResetAt, codex7dResetDriftWindow) &&
-			codex7dUsageRolledBack(previous, current) {
-			return advanceCodex7dGeneration(previous, current), true, false
-		}
-		return reconcileCodex7dAuthority(current), true, false
-	}
-
-	if source == UsageAlertSourceOpenAICodexUsageAPI && current.ResetAt != nil && current.ResetAt.After(sampledAt) {
 		if codex7dUsageRolledBack(previous, current) {
 			return advanceCodex7dGeneration(previous, current), true, false
 		}
@@ -1955,6 +1952,19 @@ func prepareCodex7dWindow(previous, current UsageAlertWindowSnapshot, source str
 	// are bounded by the 30s refresh throttle and stop at the first accepted
 	// authoritative sample.
 	if previous.AwaitingOfficialReset {
+		return UsageAlertWindowSnapshot{}, false, true
+	}
+	// Headers from overlapping requests and cached probes can alternate across
+	// a reset. Keep the pre-reset reading for the Usage API to compare against.
+	// Publishing the dip would resolve every rule and re-arm it on the next
+	// old response, even though the weekly generation has not changed.
+	if (source == UsageAlertSourceOpenAICodexHeaders || source == UsageAlertSourceOpenAICodexProbe) &&
+		current.UsedPercent < previous.UsedPercent {
+		return UsageAlertWindowSnapshot{}, false, true
+	}
+	// A late response from the old window may still have a future reset time.
+	// Compare with the anchored boundary, not the last drifting header.
+	if current.BoundaryAt != nil && (current.ResetAt == nil || current.ResetAt.Before(current.BoundaryAt.Add(-codex7dResetDriftWindow))) {
 		return UsageAlertWindowSnapshot{}, false, true
 	}
 	if current.ResetAt != nil && !current.ResetAt.After(sampledAt) {

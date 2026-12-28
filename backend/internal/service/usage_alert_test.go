@@ -683,6 +683,73 @@ func TestObserveAsyncRetriesThresholdCrossingFromNormalState(t *testing.T) {
 	require.Equal(t, int32(2), flakyRequests.Load(), "successful edge-only alerts must not repeat")
 }
 
+func TestCodexWeeklyResetWaitsForAuthorityAcrossAlternatingHeaders(t *testing.T) {
+	events := make(chan string, 32)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event UsageAlertWebhookEvent
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+		}
+		events <- event.Event
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	repo := &usageAlertDeliveryRepoStub{
+		states:  make(map[int64]*UsageAlertState),
+		webhook: &UsageAlertWebhook{ID: 1, Name: "weekly", Type: UsageAlertWebhookTypeJSONPost, URL: server.URL, Enabled: true},
+	}
+	for i, threshold := range []float64{20, 80} {
+		rule := validUsageAlertRuleForTest()
+		rule.ID = int64(i + 1)
+		rule.Metric, rule.Operator, rule.Threshold = UsageAlertMetricUsed, UsageAlertOperatorGTE, threshold
+		step := []float64{20, 5}[i]
+		rule.StepPercent = &step
+		repo.rules = append(repo.rules, rule)
+	}
+	svc := NewUsageAlertService(repo, nil)
+	defer svc.Stop()
+	svc.httpClient = server.Client()
+	refresh := &usageAlertBoundaryRefreshRecorder{}
+	svc.SetOpenAICodexBoundaryRefresher(refresh)
+	now := time.Now().UTC()
+	oldReset, newReset := now.Add(3*24*time.Hour), now.Add(7*24*time.Hour)
+	observe := func(source string, used float64, reset time.Time) {
+		now = now.Add(30 * time.Second)
+		retry := svc.observeAsync(UsageAlertSnapshot{
+			AccountID: 2, RealAccountID: 1, Platform: UsageAlertPlatformOpenAI,
+			UsageType: UsageAlertTypeOverall, Source: source, SampledAt: now,
+			Windows: map[string]UsageAlertWindowSnapshot{
+				UsageAlertWindow7d: {UsedPercent: used, RemainingPercent: 100 - used, ResetAt: &reset},
+			},
+		})
+		require.False(t, retry)
+	}
+	observe(UsageAlertSourceOpenAICodexHeaders, 92, oldReset)
+	require.Len(t, events, 2)
+	require.Equal(t, UsageAlertEventTriggered, <-events)
+	require.Equal(t, UsageAlertEventTriggered, <-events)
+
+	// The projected boundary is still days away. Old and new responses overlap.
+	for i := 0; i < 3; i++ {
+		observe(UsageAlertSourceOpenAICodexHeaders, 0, newReset)
+		observe(UsageAlertSourceOpenAICodexProbe, 92, oldReset)
+	}
+	observe(UsageAlertSourceOpenAICodexHeaders, 1, newReset)
+	require.Len(t, events, 0)
+	require.Equal(t, 1, refresh.calls)
+	require.True(t, refresh.force)
+	observe(UsageAlertSourceOpenAICodexUsageAPI, 1, newReset)
+	observe(UsageAlertSourceOpenAICodexHeaders, 92, oldReset)
+	observe(UsageAlertSourceOpenAICodexUsageAPI, 1, newReset)
+	require.Len(t, events, 1)
+	require.Equal(t, UsageAlertEventReset, <-events)
+	require.Equal(t, int64(2), repo.snapshot.Windows[UsageAlertWindow7d].Generation)
+	observe(UsageAlertSourceOpenAICodexHeaders, 21, newReset)
+	require.Len(t, events, 1)
+	require.Equal(t, UsageAlertEventTriggered, <-events)
+}
+
 func TestObserveAsyncDeduplicatesAccountResetPerWebhookAcrossRules(t *testing.T) {
 	var firstRequests atomic.Int32
 	var secondRequests atomic.Int32
@@ -2206,16 +2273,13 @@ func TestCodex7dUsageRollbackIgnoresNonAuthoritativeSources(t *testing.T) {
 				sampledAt,
 			)
 
-			require.True(t, accepted)
-			require.False(t, refresh)
-			require.Equal(t, int64(3), got.Generation)
-			require.Equal(t, &boundary, got.BoundaryAt)
+			require.False(t, accepted)
+			require.True(t, refresh)
+			require.Empty(t, got)
 		})
 	}
 }
 
-// Headers run ahead of the Usage API under load, so a header percentage must
-// never become the baseline an authoritative sample is measured against.
 // Accounts without websocket traffic only reach the Usage API once per cycle, at
 // the boundary refresh. Every other sample in between is a header, so the
 // rollback baseline has to follow the header stream: comparing the authoritative
@@ -3041,11 +3105,21 @@ func TestUsageAlertMergedSnapshotPreservesPerWindowProvenance(t *testing.T) {
 	require.Equal(t, UsageAlertSourceOpenAICodexUsageAPI, merged.Windows[UsageAlertWindow5h].Source)
 	require.Equal(t, int64(2), merged.Windows[UsageAlertWindow5h].AccountID)
 
-	evalSnap, persistedSnap, ok, _ := prepareUsageAlertSnapshot(previous, *merged)
+	evalSnap, persistedSnap, ok, refresh := prepareUsageAlertSnapshot(previous, *merged)
 	require.True(t, ok)
-	require.Equal(t, int64(4), evalSnap.Windows[UsageAlertWindow7d].Generation)
+	require.True(t, refresh)
+	require.NotContains(t, evalSnap.Windows, UsageAlertWindow7d)
+	require.Equal(t, 25.0, evalSnap.Windows[UsageAlertWindow5h].UsedPercent)
+	require.Equal(t, 80.0, persistedSnap.Windows[UsageAlertWindow7d].UsedPercent)
 	require.Equal(t, int64(4), persistedSnap.Windows[UsageAlertWindow7d].Generation)
 
+	// A rising header in the same mixed-source batch keeps its own provenance.
+	header := merged.Windows[UsageAlertWindow7d]
+	header.UsedPercent, header.RemainingPercent = 90, 10
+	merged.Windows[UsageAlertWindow7d] = header
+	evalSnap, _, ok, refresh = prepareUsageAlertSnapshot(previous, *merged)
+	require.True(t, ok)
+	require.False(t, refresh)
 	rule := validUsageAlertRuleForTest()
 	rule.ID = 77
 	rule.Window = UsageAlertWindow7d
