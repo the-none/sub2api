@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 type claudeResetReconcileRepo struct {
 	mockAccountRepoForGemini
 	clearRateLimitCalls int
+	usageRecoveryClears int
 	observedLimitedAt   time.Time
 	observedResetAt     time.Time
 	rearmed             bool // a newer 429 replaced the observed generation
@@ -34,6 +36,15 @@ func (r *claudeResetReconcileRepo) ClearAnthropicRateLimitIfObserved(_ context.C
 	if r.rearmed {
 		return false, nil
 	}
+	current := r.accountsByID[id]
+	return current != nil && current.RateLimitedAt != nil && current.RateLimitResetAt != nil &&
+		current.RateLimitedAt.Equal(limitedAt) && current.RateLimitResetAt.Equal(resetAt), nil
+}
+
+// ClearAnthropicOAuthRateLimitIfObserved is the CAS used by the regular usage
+// refresh recovery; it is counted separately from the reset reconciler's clear.
+func (r *claudeResetReconcileRepo) ClearAnthropicOAuthRateLimitIfObserved(_ context.Context, id int64, limitedAt, resetAt time.Time) (bool, error) {
+	r.usageRecoveryClears++
 	current := r.accountsByID[id]
 	return current != nil && current.RateLimitedAt != nil && current.RateLimitResetAt != nil &&
 		current.RateLimitedAt.Equal(limitedAt) && current.RateLimitResetAt.Equal(resetAt), nil
@@ -292,6 +303,86 @@ func TestRefreshClaudeUsageAfterResetDoesNotJoinPreResetQuery(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, float64(2), after.FiveHour.Utilization, "the pre-reset response must not overwrite the cache")
 	require.Equal(t, 2, fetcher.callCount())
+}
+
+// claudeRecoveredUsageResponse decodes a response with explicit 5h/7d windows;
+// the usage-refresh recovery only trusts windows upstream actually returned.
+func claudeRecoveredUsageResponse(t *testing.T) *ClaudeUsageResponse {
+	t.Helper()
+	var resp ClaudeUsageResponse
+	require.NoError(t, json.Unmarshal([]byte(`{"five_hour":{"utilization":3},"seven_day":{"utilization":4}}`), &resp))
+	return &resp
+}
+
+func claudeRateLimitedUsageAccount() *Account {
+	account := claudeResetUsageAccount()
+	limitedAt := time.Now().Add(-time.Hour)
+	resetAt := time.Now().Add(3 * time.Hour)
+	account.RateLimitedAt, account.RateLimitResetAt = &limitedAt, &resetAt
+	return account
+}
+
+func TestGetUsageClearsObservedAnthropicRateLimitOnlyFromFreshResponse(t *testing.T) {
+	account := claudeRateLimitedUsageAccount()
+	observedLimitedAt := *account.RateLimitedAt
+	cache := NewUsageCache()
+	cache.windowStatsCache.Store(int64(7), &windowStatsCache{stats: &WindowStats{}, timestamp: time.Now()})
+	fetcher := &claudeResetUsageFetcherStub{resp: claudeRecoveredUsageResponse(t)}
+	svc := newClaudeResetUsageService(account, fetcher, cache)
+	repo := svc.accountRepo.(*claudeResetReconcileRepo)
+
+	_, err := svc.GetUsage(context.Background(), 7)
+	require.NoError(t, err)
+	require.Equal(t, 1, fetcher.callCount())
+	require.Equal(t, 1, repo.usageRecoveryClears, "a fresh recovered response clears the observed 429")
+	require.Nil(t, account.RateLimitedAt)
+	require.Zero(t, repo.clearRateLimitCalls, "the reset reconciler clear is not involved")
+
+	// A newer 429 armed after that response must not be lifted by the cached copy.
+	rearmedAt := time.Now()
+	rearmedReset := time.Now().Add(2 * time.Hour)
+	account.RateLimitedAt, account.RateLimitResetAt = &rearmedAt, &rearmedReset
+	_, err = svc.GetUsage(context.Background(), 7)
+	require.NoError(t, err)
+	require.Equal(t, 1, fetcher.callCount(), "precondition: served from cache")
+	require.Equal(t, 1, repo.usageRecoveryClears, "a cached response is not recovery evidence")
+	require.NotNil(t, account.RateLimitedAt)
+	require.NotEqual(t, observedLimitedAt, *account.RateLimitedAt)
+}
+
+func TestGetUsageYieldingToResetResponseLeavesClearingToReconciler(t *testing.T) {
+	account := claudeRateLimitedUsageAccount()
+	fetcher := &claudeResetUsageFetcherStub{
+		resp:         claudeRecoveredUsageResponse(t),
+		first:        claudeRecoveredUsageResponse(t),
+		firstStarted: make(chan struct{}),
+		releaseFirst: make(chan struct{}),
+	}
+	cache := NewUsageCache()
+	cache.windowStatsCache.Store(int64(7), &windowStatsCache{stats: &WindowStats{}, timestamp: time.Now()})
+	svc := newClaudeResetUsageService(account, fetcher, cache)
+	repo := svc.accountRepo.(*claudeResetReconcileRepo)
+
+	type result struct {
+		usage *UsageInfo
+		err   error
+	}
+	preReset := make(chan result, 1)
+	go func() {
+		usage, err := svc.GetUsage(context.Background(), 7)
+		preReset <- result{usage, err}
+	}()
+	<-fetcher.firstStarted
+
+	_, err := svc.RefreshClaudeUsageAfterReset(context.Background(), 7)
+	require.NoError(t, err)
+	close(fetcher.releaseFirst)
+
+	old := <-preReset
+	require.NoError(t, old.err, "the yielded response must still decode as a usage fetch result")
+	require.NotNil(t, old.usage)
+	require.Zero(t, repo.usageRecoveryClears, "the reset reconciler owns clearing for its own response")
+	require.NotNil(t, account.RateLimitedAt)
 }
 
 func TestRefreshClaudeUsageAfterResetIgnoresPassiveFableBackfill(t *testing.T) {

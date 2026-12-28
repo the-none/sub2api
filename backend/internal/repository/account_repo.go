@@ -2465,11 +2465,12 @@ func (r *accountRepository) ClearRateLimitIfObserved(ctx context.Context, id int
 	return true, nil
 }
 
-// ClearAnthropicRateLimitIfObserved clears only the Anthropic OAuth 429
-// cooldown generation observed before a confirmed Claude reset redemption. The
-// independent overload block is preserved, and a newer or re-armed generation
-// (different timestamps) is left untouched.
-func (r *accountRepository) ClearAnthropicRateLimitIfObserved(ctx context.Context, id int64, observedLimitedAt, observedResetAt time.Time) (bool, error) {
+// ClearAnthropicOAuthRateLimitIfObserved clears exactly the Anthropic OAuth
+// account-level 429 rate-limit generation observed before a fresh usage
+// refresh or a confirmed Claude reset redemption. The independent overload
+// block is preserved, and a newer or re-armed generation (different
+// timestamps) is left untouched.
+func (r *accountRepository) ClearAnthropicOAuthRateLimitIfObserved(ctx context.Context, id int64, observedLimitedAt, observedResetAt time.Time) (bool, error) {
 	updated, err := r.client.Account.Update().
 		Where(
 			dbaccount.IDEQ(id),
@@ -2493,6 +2494,12 @@ func (r *accountRepository) ClearAnthropicRateLimitIfObserved(ctx context.Contex
 	}
 	r.syncSchedulerAccountSnapshot(ctx, id)
 	return true, nil
+}
+
+// ClearAnthropicRateLimitIfObserved is used by the Claude reset reconciler; it
+// shares the observed-generation CAS with ClearAnthropicOAuthRateLimitIfObserved.
+func (r *accountRepository) ClearAnthropicRateLimitIfObserved(ctx context.Context, id int64, observedLimitedAt, observedResetAt time.Time) (bool, error) {
+	return r.ClearAnthropicOAuthRateLimitIfObserved(ctx, id, observedLimitedAt, observedResetAt)
 }
 
 // ClearOpenAIRateLimitIfObserved clears only the OpenAI account-level 429
