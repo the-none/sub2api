@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"syscall"
@@ -411,4 +412,65 @@ func TestProxyResponsesWebSocketV2Passthrough_DialFailureTriggersFailover(t *tes
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, http.StatusUpgradeRequired, failoverErr.StatusCode)
+}
+
+// Fork: a handshake 429 must still force an authoritative Codex usage refresh so
+// usage alerts observe the terminal sample, even when the 429 carries only a JSON
+// cooldown and no x-codex-* readings.
+func TestHandleOpenAIWSIngressDialFailure_429ForcesUsageRefresh(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	quotaHeaders := http.Header{
+		"X-Codex-Primary-Used-Percent":        []string{"100"},
+		"X-Codex-Primary-Window-Minutes":      []string{"10080"},
+		"X-Codex-Primary-Reset-After-Seconds": []string{"3600"},
+	}
+	body := []byte(`{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}`)
+
+	for _, passthrough := range []bool{false, true} {
+		for _, withHeaders := range []bool{false, true} {
+			for _, shadow := range []bool{false, true} {
+				name := fmt.Sprintf("passthrough=%t/headers=%t/shadow=%t", passthrough, withHeaders, shadow)
+				t.Run(name, func(t *testing.T) {
+					repo := &wsDialFailoverTestAccountRepo{}
+					refresher := &codexUsageSnapshotRefreshRecorder{calls: make(chan bool, 4)}
+					svc := &OpenAIGatewayService{
+						cfg:              &config.Config{},
+						accountRepo:      repo,
+						rateLimitService: NewRateLimitService(repo, nil, &config.Config{}, nil, nil),
+						usageRefresher:   refresher,
+					}
+					c, _ := gin.CreateTestContext(httptest.NewRecorder())
+					c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+					account := &Account{ID: 7201, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+					if shadow {
+						parentID := int64(7200)
+						account.ParentAccountID = &parentID
+						require.True(t, account.IsShadow())
+					}
+					var headers http.Header
+					if withHeaders {
+						headers = quotaHeaders.Clone()
+					}
+					dialErr := &openAIWSDialError{
+						StatusCode:      http.StatusTooManyRequests,
+						ResponseHeaders: headers,
+						ResponseBody:    body,
+						Err:             errors.New("handshake status 429"),
+					}
+
+					mapped, handled := svc.handleOpenAIWSIngressDialFailure(context.Background(), c, account, "gpt-5.4", dialErr, true, passthrough)
+					require.True(t, handled)
+					var failoverErr *UpstreamFailoverError
+					require.ErrorAs(t, mapped, &failoverErr)
+					require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+					if !shadow {
+						require.Equal(t, 1, repo.setRateLimitedCalls)
+					}
+
+					require.Len(t, refresher.calls, 1, "exactly one forced refresh (shadow refreshes inside handleOpenAIAccountUpstreamError)")
+					require.True(t, <-refresher.calls)
+				})
+			}
+		}
+	}
 }

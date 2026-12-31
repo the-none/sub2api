@@ -466,6 +466,9 @@ func (s *OpenAIGatewayService) handleOpenAIWSIngressDialFailure(
 		// pass both directly to handleOpenAIAccountUpstreamError (do NOT route through
 		// persistOpenAIWSRateLimitSignal, which strips headers when responseBody is non-empty).
 		shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, respHeaders, respBody, canonicalModel)
+		// The handshake 429 may carry only a JSON cooldown and no x-codex-* readings,
+		// so force the authoritative snapshot that lets alerts see the terminal sample.
+		s.refreshOpenAIWSRateLimitUsage(account)
 		return s.newOpenAIAccountFailoverError(account, http.StatusTooManyRequests, respHeaders, respBody, strings.TrimSpace(err.Error()), shouldDisable, false), true
 	}
 
@@ -939,13 +942,19 @@ func (s *OpenAIGatewayService) persistOpenAIWSRateLimitSignal(ctx context.Contex
 		headers = openAIWSSemantic429Headers(account, model, headers)
 	}
 	s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, headers, responseBody, model)
-	// A reused WS lease only has the original handshake headers. Force an
-	// authoritative quota refresh so the terminal 100% sample reaches alerts.
-	// Shadow accounts already refresh in handleOpenAIAccountUpstreamError because
-	// their HTTP and WS 429 headers both belong to the global quota dimension.
-	if s.usageRefresher != nil && !account.IsShadow() {
-		s.usageRefresher.RefreshOpenAICodexUsageSnapshot(account.ID, true)
+	// A reused WS lease only has the original handshake headers.
+	s.refreshOpenAIWSRateLimitUsage(account)
+}
+
+// refreshOpenAIWSRateLimitUsage forces an authoritative quota refresh after a
+// WS 429 so the terminal 100% sample reaches usage alerts. Shadow accounts
+// already refresh in handleOpenAIAccountUpstreamError because their HTTP and WS
+// 429 headers both belong to the global quota dimension.
+func (s *OpenAIGatewayService) refreshOpenAIWSRateLimitUsage(account *Account) {
+	if s == nil || s.usageRefresher == nil || account == nil || account.IsShadow() {
+		return
 	}
+	s.usageRefresher.RefreshOpenAICodexUsageSnapshot(account.ID, true)
 }
 
 func openAIWSSemantic429Headers(account *Account, model string, headers http.Header) http.Header {
